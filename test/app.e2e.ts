@@ -389,4 +389,70 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       warnings: ['Unit cost taken from the product: ₹300'],
     });
   });
+  it('saves a personal sidebar layout', async () => {
+    const sidebar = {
+      rows: [
+        { t: 'h', id: 'h1', title: 'Selling' },
+        { t: 'l', key: 'orders' },
+        { t: 's', id: 's1', title: 'Stock' },
+        { t: 'l', key: 'inventory', sub: true, label: 'Stock' },
+      ],
+      hidden: ['labels'],
+    };
+    await http().put('/auth/me/preferences').set(auth()).send({ sidebar }).expect(200);
+    const me = await http().get('/auth/me').set(auth()).expect(200);
+    expect(me.body.preferences.sidebar).toEqual(sidebar);
+    await http()
+      .put('/auth/me/preferences')
+      .set(auth())
+      .send({ sidebar: { rows: [{ t: 'x' }] } })
+      .expect(400);
+    await http().put('/auth/me/preferences').set(auth()).send({ sidebar: null }).expect(200);
+    expect((await http().get('/auth/me').set(auth())).body.preferences).toEqual({});
+  });
+
+  it('builds the daily closing, stock, non-moving, category, SKU and team reports', async () => {
+    const daily = await http().get('/admin/reports/daily').set(auth()).expect(200);
+    expect(daily.body.sales).toMatchObject({ total: 270, orders: 2 });
+    // Both orders are fully paid by UPI by now (one at sale, one later).
+    expect(daily.body.sales).toMatchObject({ credit: 0, receivedTotal: 270 });
+    expect(daily.body.sales.received.UPI).toBe(270);
+    expect(daily.body.purchases).toMatchObject({ total: 600, bills: 2 });
+    expect(daily.body.purchases.paid).toMatchObject({ CASH: 500, UPI: 40 });
+    expect(daily.body.cashBank).toMatchObject({ cashIn: 0, cashOut: 500, onlineIn: 270, onlineOut: 40 });
+    expect(daily.body.outstanding).toMatchObject({ receivableTillDate: 0, payableTillDate: 60, payableThisYear: 60 });
+    expect(daily.body.companies).toEqual([expect.objectContaining({ name: 'Fezy Fashion', sales: 270, orders: 2 })]);
+
+    const stock = await http().get('/admin/reports/stock').set(auth()).query({ search: 'RG001' }).expect(200);
+    expect(stock.body.items[0]).toMatchObject({ sku: 'RG001', opening: 0, inward: 10, outward: 3, closing: 7, closingValue: 350 });
+
+    const nonMoving = await http().get('/admin/reports/non-moving').set(auth()).expect(200);
+    expect(nonMoving.body.items.map((i: { sku: string }) => i.sku)).toContain('RG002');
+    expect(nonMoving.body.items.map((i: { sku: string }) => i.sku)).not.toContain('RG001');
+
+    const cats = await http().get('/admin/reports/categories').set(auth()).expect(200);
+    expect(cats.body.items[0]).toMatchObject({ name: 'Rings', salesQty: 3, salesValue: 270, purchaseQty: 14, purchaseValue: 600 });
+    expect(cats.body.items[0].topSkus[0]).toMatchObject({ sku: 'RG001', quantity: 3 });
+
+    const sku = await http().get('/admin/reports/sku').set(auth()).query({ sku: 'rg001' }).expect(200);
+    expect(sku.body).toMatchObject({ timesSold: 2, pieces: 3, revenue: 270, inStock: 7 });
+    await http().get('/admin/reports/sku').set(auth()).query({ sku: 'NOPE' }).expect(404);
+
+    const staff = await http().get('/admin/reports/staff').set(auth()).expect(200);
+    expect(staff.body.items[0]).toMatchObject({ name: 'Admin', sold: 2, soldValue: 270, steps: { CREATED: 2, PACKED: 1 } });
+
+    const xlsx = await http()
+      .get('/admin/reports/daily')
+      .query({ format: 'xlsx' })
+      .set(auth())
+      .buffer(true)
+      .parse((r, cb) => {
+        const chunks: Buffer[] = [];
+        r.on('data', (c: Buffer) => chunks.push(c));
+        r.on('end', () => cb(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+    expect((await readSheet(xlsx.body as Buffer))[0][0]).toBe('Daily closing');
+    await http().get('/admin/reports/stock').query({ from: '2026-02-01', to: '2026-01-01' }).set(auth()).expect(400);
+  });
 });

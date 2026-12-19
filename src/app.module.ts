@@ -10,6 +10,7 @@ import { LabelsModule } from './labels/labels.module';
 import { MediaModule } from './media/media.module';
 import { CustomersModule } from './customers/customers.module';
 import { ImportsModule } from './imports/imports.module';
+import { ReportsModule } from './reports/reports.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProductsModule } from './products/products.module';
 import { PurchasesModule } from './purchases/purchases.module';
@@ -37,6 +38,7 @@ import { UsersModule } from './users/users.module';
     MediaModule,
     CustomersModule,
     ImportsModule,
+    ReportsModule,
   ],
   controllers: [HealthController],
 })

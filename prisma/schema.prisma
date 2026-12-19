@@ -97,6 +97,8 @@ model User {
   phone        String?
   isSuperAdmin Boolean  @default(false)
   isActive     Boolean  @default(true)
+  /// Personal settings such as the sidebar layout (see auth.controller.ts preferencesSchema).
+  preferences  Json     @default("{}")
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
