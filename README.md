@@ -42,7 +42,48 @@ header, or the request host.
 | Storefront | `/store/config`, `/store/categories`, `/store/products`, `/store/products/:sku` | Public |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
 
-## Local development
+## Run everything locally with Docker (Windows, macOS, Linux)
+
+The quickest way to try the whole system before any server exists. Needs Docker Desktop and Git.
+
+```powershell
+mkdir jeweller; cd jeweller
+git clone https://github.com/GanatraDeep/multi_brand_jeweller_backend.git
+git clone https://github.com/GanatraDeep/multi_brand_jeweller_frontend.git
+# While the first pull requests are open, test their branch in both repos:
+git -C multi_brand_jeweller_backend checkout claude/project-thread-m5ql2w
+git -C multi_brand_jeweller_frontend checkout claude/project-thread-m5ql2w
+
+cd multi_brand_jeweller_backend
+docker compose up --build
+```
+
+The first build takes a few minutes. When the logs settle:
+
+| Open | What |
+| --- | --- |
+| http://localhost:5173 | Admin / ERP. Sign in as `admin@example.com` / `change-me` |
+| http://fezy-fashion.localhost:3001 | Fezy Fashion storefront (B2B) |
+| http://bhagvat-imitation.localhost:3001 | Bhagvat Imitation storefront (B2B) |
+| http://yamiluxe.localhost:3001 | Yamiluxe storefront (D2C) |
+| http://brand-4.localhost:3001 | Brand 4 storefront (D2C) |
+| http://localhost:3000/health | API health |
+| `localhost:5432`, user/password/db `jeweller` | PostgreSQL, for pgAdmin or DBeaver |
+
+`*.localhost` addresses work in Chrome and Edge with no setup. Storefronts stay empty until you create products
+in the admin and give them a price on that brand.
+
+| Task | Command (in `multi_brand_jeweller_backend`) |
+| --- | --- |
+| Stop | `Ctrl+C`, or `docker compose down` |
+| Start again (keeps data) | `docker compose up` |
+| Rebuild after pulling new code | `docker compose up --build` |
+| Wipe the local database and start fresh | `docker compose down -v` then `docker compose up --build` |
+| See API logs | `docker compose logs -f api` |
+
+Migrations run automatically on every start (the `migrate` service), the same way the server deploy does.
+
+## Local development (hot reload, without Docker for the API)
 
 Prerequisites: Node 22, pnpm 10, PostgreSQL 16+ running locally.
 
