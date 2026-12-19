@@ -1,14 +1,17 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
-import { AuthUser, CompanyId, CurrentUser, RequirePermission } from '../common/decorators';
-import { paginationSchema } from '../common/pagination';
+import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
-import { SaleInput, saleSchema, SalesService } from './sales.service';
+import { ORDER_FLOW, SaleInput, SaleQuery, saleQuerySchema, saleSchema, SalesService } from './sales.service';
 
 const cancelSchema = z.object({ reason: z.string().optional() });
+const statusSchema = z.object({ status: z.enum(ORDER_FLOW), note: z.string().optional() });
 
-/** Company-scoped: send the `X-Company-Id` header. */
+/**
+ * Reads cover the company in `X-Company-Id`, or every company the user can see when it is absent or "all".
+ * Writes need a company: `X-Company-Id` or `companyId` in the body.
+ */
 @Controller('admin/sales')
 export class SalesController {
   constructor(private readonly sales: SalesService) {}
@@ -31,15 +34,26 @@ export class SalesController {
     return this.sales.cancel(companyId, user.id, id, body.reason);
   }
 
+  @RequirePermission(PERMISSIONS.salesWrite)
+  @Patch(':id/status')
+  advance(
+    @CompanyId() companyId: string,
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodPipe(statusSchema)) body: z.infer<typeof statusSchema>,
+  ) {
+    return this.sales.advance(companyId, user.id, id, body.status, body.note);
+  }
+
   @RequirePermission(PERMISSIONS.salesRead)
   @Get()
-  list(@CompanyId() companyId: string, @Query(new ZodPipe(paginationSchema)) q: { page: number; pageSize: number }) {
-    return this.sales.list(companyId, q.page, q.pageSize);
+  list(@CompanyScope() scope: CompanyScopeValue, @Query(new ZodPipe(saleQuerySchema)) q: SaleQuery) {
+    return this.sales.list(scope, q);
   }
 
   @RequirePermission(PERMISSIONS.salesRead)
   @Get(':id')
-  get(@CompanyId() companyId: string, @Param('id', ParseUUIDPipe) id: string) {
-    return this.sales.get(companyId, id);
+  get(@CompanyScope() scope: CompanyScopeValue, @Param('id', ParseUUIDPipe) id: string) {
+    return this.sales.get(scope, id);
   }
 }

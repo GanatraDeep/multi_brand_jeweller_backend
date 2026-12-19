@@ -122,8 +122,41 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(res.body.message).toContain('Not enough stock');
   });
 
-  it('requires the company header on company-scoped routes', async () => {
-    await http().get('/admin/sales').set(auth()).expect(400);
+  it('lists every company by default and needs a company to write', async () => {
+    const all = await http().get('/admin/sales').set(auth()).expect(200);
+    expect(all.body.total).toBe(1);
+    expect(all.body.items[0].company.name).toBe('Fezy Fashion');
+    await http()
+      .post('/admin/sales')
+      .set(auth())
+      .send({ items: [{ sku: 'RG001', quantity: 1, unitPrice: 90 }] })
+      .expect(400);
+    // companyId in the body is accepted instead of the header
+    await http()
+      .post('/admin/sales')
+      .set(auth())
+      .send({ companyId, items: [{ sku: 'RG001', quantity: 1, unitPrice: 90 }], amountPaid: 90, paymentMethod: 'UPI' })
+      .expect(201);
+  });
+
+  it('moves an order forward and records who did it', async () => {
+    const list = await http().get('/admin/sales').set(auth()).query({ search: 'SO-00001' }).expect(200);
+    const id = list.body.items[0].id;
+    const res = await http().patch(`/admin/sales/${id}/status`).set(auth()).send({ companyId, status: 'PACKED' }).expect(200);
+    expect(res.body.status).toBe('PACKED');
+    expect(res.body.events.map((e: { status: string }) => e.status)).toEqual(['CREATED', 'PACKED']);
+    expect(res.body.events[1].user.name).toBe('Admin');
+    await http().patch(`/admin/sales/${id}/status`).set(auth()).send({ companyId, status: 'PROCESSING' }).expect(409);
+  });
+
+  it('summarises sales, stock and dues on the dashboard', async () => {
+    const res = await http().get('/admin/dashboard').set(auth()).query({ days: 7 }).expect(200);
+    expect(res.body.sales).toEqual({ total: 270, orders: 2, collected: 90 });
+    expect(res.body.receivable).toBe(180);
+    expect(res.body.salesByDay).toHaveLength(7);
+    expect(res.body.salesByDay.at(-1).total).toBe(270);
+    expect(res.body.stock).toMatchObject({ pieces: 7, value: 350 });
+    expect(res.body.salesByStorefront.map((r: { name: string }) => r.name).sort()).toEqual(['Direct (ERP / phone)', 'Fezy Fashion']);
   });
 
   it('serves the brand catalogue to the storefront', async () => {

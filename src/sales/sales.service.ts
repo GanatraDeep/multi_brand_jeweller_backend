@@ -1,8 +1,10 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
+import { CompanyScopeValue, companyWhere } from '../common/decorators';
 import { discounted, round2 } from '../common/money';
 import { paginate } from '../common/pagination';
 import { paymentMethodSchema, paymentStatusFor } from '../common/payments';
+import type { Prisma, SaleStatus } from '../generated/prisma/client';
 import { InventoryService } from '../inventory/inventory.service';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
@@ -102,6 +104,7 @@ export class SalesService {
           items: { create: lines },
         },
       });
+      await tx.saleEvent.create({ data: { saleId: sale.id, status: 'CREATED', userId } });
       if (input.amountPaid > 0 && input.paymentMethod) {
         await tx.payment.create({ data: { companyId, saleId: sale.id, amount: input.amountPaid, method: input.paymentMethod } });
       }
@@ -140,27 +143,79 @@ export class SalesService {
     });
   }
 
-  list(companyId: string, page: number, pageSize: number) {
-    return this.prisma.sale.findMany({
-      where: { companyId },
-      include: { customer: { select: { name: true } }, storefront: { select: { name: true } }, salesPerson: { select: { name: true } } },
-      orderBy: { saleDate: 'desc' },
-      ...paginate(page, pageSize),
+  /** Moves an order one step along its lifecycle and records who did it. */
+  advance(companyId: string, userId: string, id: string, status: SaleStatus, note?: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const sale = await tx.sale.findFirst({ where: { id, companyId } });
+      if (!sale) throw new NotFoundException();
+      const from = ORDER_FLOW.indexOf(sale.status as (typeof ORDER_FLOW)[number]);
+      const to = ORDER_FLOW.indexOf(status as (typeof ORDER_FLOW)[number]);
+      if (from < 0 || to <= from) throw new ConflictException(`Cannot move an order from ${sale.status} to ${status}`);
+      await tx.sale.update({ where: { id }, data: { status } });
+      await tx.saleEvent.create({ data: { saleId: id, status, userId, note } });
+      return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     });
   }
 
-  async get(companyId: string, id: string) {
-    const s = await this.prisma.sale.findFirst({ where: { id, companyId }, include: saleInclude });
+  async list(scope: CompanyScopeValue, q: SaleQuery) {
+    const where: Prisma.SaleWhereInput = {
+      ...companyWhere(scope),
+      status: q.status,
+      storefrontId: q.storefrontId,
+      ...(q.search
+        ? {
+            OR: [
+              { number: { contains: q.search, mode: 'insensitive' } },
+              { customer: { name: { contains: q.search, mode: 'insensitive' } } },
+              { customer: { phone: { contains: q.search } } },
+            ],
+          }
+        : {}),
+    };
+    const [items, total] = await this.prisma.$transaction([
+      this.prisma.sale.findMany({
+        where,
+        include: {
+          company: { select: { id: true, name: true } },
+          customer: { select: { name: true, phone: true } },
+          storefront: { select: { id: true, name: true, theme: true } },
+          salesPerson: { select: { name: true } },
+          _count: { select: { items: true } },
+        },
+        orderBy: { saleDate: 'desc' },
+        ...paginate(q.page, q.pageSize),
+      }),
+      this.prisma.sale.count({ where }),
+    ]);
+    return { items, total, page: q.page, pageSize: q.pageSize };
+  }
+
+  async get(scope: CompanyScopeValue, id: string) {
+    const s = await this.prisma.sale.findFirst({ where: { id, ...companyWhere(scope) }, include: saleInclude });
     if (!s) throw new NotFoundException();
     return s;
   }
 }
 
+/** Forward order lifecycle (PRD §15). CANCELLED is reached through cancel(). */
+export const ORDER_FLOW = ['CREATED', 'PROCESSING', 'VERIFIED', 'PACKED', 'SHIPPED', 'COMPLETED'] as const;
+
+export const saleQuerySchema = z.object({
+  status: z.enum([...ORDER_FLOW, 'CANCELLED']).optional(),
+  storefrontId: z.uuid().optional(),
+  search: z.string().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
+export type SaleQuery = z.infer<typeof saleQuerySchema>;
+
 const saleInclude = {
+  company: { select: { id: true, name: true } },
   customer: true,
   storefront: { select: { id: true, name: true } },
   salesPerson: { select: { id: true, name: true } },
   createdBy: { select: { id: true, name: true } },
   items: true,
   payments: true,
+  events: { include: { user: { select: { name: true } } }, orderBy: { createdAt: 'asc' } },
 } as const;

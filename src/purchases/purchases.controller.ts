@@ -1,11 +1,14 @@
 import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
-import { AuthUser, CompanyId, CurrentUser, RequirePermission } from '../common/decorators';
+import { z } from 'zod';
+import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser, RequirePermission } from '../common/decorators';
 import { paginationSchema } from '../common/pagination';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
 import { PurchaseInput, purchaseSchema, PurchasesService } from './purchases.service';
 
-/** Company-scoped: send the `X-Company-Id` header. */
+const listSchema = paginationSchema.extend({ search: z.string().optional() });
+
+/** Reads: `X-Company-Id` or all visible companies. Writes: `X-Company-Id` or `companyId` in the body. */
 @Controller('admin/purchases')
 export class PurchasesController {
   constructor(private readonly purchases: PurchasesService) {}
@@ -18,13 +21,13 @@ export class PurchasesController {
 
   @RequirePermission(PERMISSIONS.purchasesRead)
   @Get()
-  list(@CompanyId() companyId: string, @Query(new ZodPipe(paginationSchema)) q: { page: number; pageSize: number }) {
-    return this.purchases.list(companyId, q.page, q.pageSize);
+  list(@CompanyScope() scope: CompanyScopeValue, @Query(new ZodPipe(listSchema)) q: z.infer<typeof listSchema>) {
+    return this.purchases.list(scope, q.page, q.pageSize, q.search);
   }
 
   @RequirePermission(PERMISSIONS.purchasesRead)
   @Get(':id')
-  get(@CompanyId() companyId: string, @Param('id', ParseUUIDPipe) id: string) {
-    return this.purchases.get(companyId, id);
+  get(@CompanyScope() scope: CompanyScopeValue, @Param('id', ParseUUIDPipe) id: string) {
+    return this.purchases.get(scope, id);
   }
 }

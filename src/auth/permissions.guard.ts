@@ -28,13 +28,31 @@ export class PermissionsGuard implements CanActivate {
     if (!permission) return true;
 
     const companyScoped = COMPANY_SCOPED.some((p) => permission.startsWith(p));
-    let companyId: string | undefined;
-    if (companyScoped) {
-      companyId = req.headers['x-company-id'];
-      if (!companyId) throw new BadRequestException('X-Company-Id header is required');
-      req.companyId = companyId;
+    if (!companyScoped) {
+      if (!hasPermission(user, permission)) throw new ForbiddenException(`Missing permission ${permission}`);
+      return true;
     }
-    if (!hasPermission(user, permission, companyId)) throw new ForbiddenException(`Missing permission ${permission}`);
+
+    // Company-scoped: a specific company comes from X-Company-Id (or `companyId` in a write's body).
+    // Without one ("all"), reads cover every company the user holds the permission in.
+    const header = req.headers['x-company-id'] as string | undefined;
+    const companyId = header && header !== 'all' ? header : (req.body?.companyId as string | undefined);
+    const isRead = req.method === 'GET';
+
+    if (companyId) {
+      if (!hasPermission(user, permission, companyId)) throw new ForbiddenException(`Missing permission ${permission}`);
+      req.companyId = companyId;
+      req.companyIds = [companyId];
+      return true;
+    }
+    if (!isRead) throw new BadRequestException('Choose a company: send X-Company-Id or companyId');
+    if (user.isSuperAdmin) {
+      req.companyIds = undefined; // all companies
+      return true;
+    }
+    const allowed = user.memberships.filter((m) => m.isCompanyAdmin || m.permissions.includes(permission)).map((m) => m.companyId);
+    if (!allowed.length) throw new ForbiddenException(`Missing permission ${permission}`);
+    req.companyIds = allowed;
     return true;
   }
 }

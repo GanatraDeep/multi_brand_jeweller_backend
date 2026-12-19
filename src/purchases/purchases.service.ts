@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
+import { CompanyScopeValue, companyWhere } from '../common/decorators';
 import { round2 } from '../common/money';
+import type { Prisma } from '../generated/prisma/client';
 import { paginate } from '../common/pagination';
 import { paymentMethodSchema, paymentStatusFor } from '../common/payments';
 import { InventoryService } from '../inventory/inventory.service';
@@ -81,23 +83,39 @@ export class PurchasesService {
     });
   }
 
-  list(companyId: string, page: number, pageSize: number) {
-    return this.prisma.purchase.findMany({
-      where: { companyId },
-      include: { supplier: { select: { name: true } }, createdBy: { select: { name: true } } },
-      orderBy: { purchaseDate: 'desc' },
-      ...paginate(page, pageSize),
-    });
+  async list(scope: CompanyScopeValue, page: number, pageSize: number, search?: string) {
+    const where: Prisma.PurchaseWhereInput = {
+      ...companyWhere(scope),
+      ...(search
+        ? { OR: [{ number: { contains: search, mode: 'insensitive' } }, { supplier: { name: { contains: search, mode: 'insensitive' } } }] }
+        : {}),
+    };
+    const [items, total] = await this.prisma.$transaction([
+      this.prisma.purchase.findMany({
+        where,
+        include: {
+          company: { select: { id: true, name: true } },
+          supplier: { select: { name: true } },
+          createdBy: { select: { name: true } },
+          _count: { select: { items: true } },
+        },
+        orderBy: { purchaseDate: 'desc' },
+        ...paginate(page, pageSize),
+      }),
+      this.prisma.purchase.count({ where }),
+    ]);
+    return { items, total, page, pageSize };
   }
 
-  async get(companyId: string, id: string) {
-    const p = await this.prisma.purchase.findFirst({ where: { id, companyId }, include: purchaseInclude });
+  async get(scope: CompanyScopeValue, id: string) {
+    const p = await this.prisma.purchase.findFirst({ where: { id, ...companyWhere(scope) }, include: purchaseInclude });
     if (!p) throw new NotFoundException();
     return p;
   }
 }
 
 const purchaseInclude = {
+  company: { select: { id: true, name: true } },
   supplier: true,
   createdBy: { select: { id: true, name: true } },
   items: { include: { variant: { select: { sku: true, product: { select: { name: true } } } } } },

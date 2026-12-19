@@ -105,6 +105,7 @@ model User {
   purchasesCreated   Purchase[]      @relation("PurchaseCreatedBy")
   salesCreated       Sale[]          @relation("SaleCreatedBy")
   salesAsSalesPerson Sale[]          @relation("SaleSalesPerson")
+  saleEvents         SaleEvent[]
 }
 
 /// A user's access to one company, with per-user permission keys (see src/common/permissions.ts).
@@ -422,10 +423,26 @@ model Sale {
   createdBy   User        @relation("SaleCreatedBy", fields: [createdById], references: [id])
   items       SaleItem[]
   payments    Payment[]
+  events      SaleEvent[]
 
   @@unique([companyId, number])
   @@index([saleDate])
   @@index([storefrontId])
+}
+
+/// Who moved an order to each status and when (processed, verified, packed, shipped…), for accountability (PRD §12).
+model SaleEvent {
+  id        String     @id @default(uuid()) @db.Uuid
+  saleId    String     @db.Uuid
+  status    SaleStatus
+  userId    String     @db.Uuid
+  note      String?
+  createdAt DateTime   @default(now())
+
+  sale Sale @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([saleId, createdAt])
 }
 
 model SaleItem {

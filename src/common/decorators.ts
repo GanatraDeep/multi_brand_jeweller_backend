@@ -24,7 +24,21 @@ export const CurrentUser = createParamDecorator((_: unknown, ctx: ExecutionConte
   return ctx.switchToHttp().getRequest().user;
 });
 
-/** Company the request acts on, validated by PermissionsGuard. */
+/** The single company a write acts on, validated by PermissionsGuard. */
 export const CompanyId = createParamDecorator((_: unknown, ctx: ExecutionContext): string | undefined => {
   return ctx.switchToHttp().getRequest().companyId;
 });
+
+/**
+ * Companies a read covers. `companyIds` undefined = every company (super admin viewing "All brands").
+ * Use `companyWhere(scope)` to turn it into a Prisma filter.
+ */
+export interface CompanyScopeValue {
+  companyIds?: string[];
+}
+
+export const CompanyScope = createParamDecorator((_: unknown, ctx: ExecutionContext): CompanyScopeValue => {
+  return { companyIds: ctx.switchToHttp().getRequest().companyIds };
+});
+
+export const companyWhere = (scope: CompanyScopeValue) => (scope.companyIds ? { companyId: { in: scope.companyIds } } : {});
