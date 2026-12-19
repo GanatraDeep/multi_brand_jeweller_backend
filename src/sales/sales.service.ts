@@ -1,0 +1,166 @@
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { z } from 'zod';
+import { discounted, round2 } from '../common/money';
+import { paginate } from '../common/pagination';
+import { paymentMethodSchema, paymentStatusFor } from '../common/payments';
+import { InventoryService } from '../inventory/inventory.service';
+import { nextCounter } from '../prisma/counters';
+import { PrismaService } from '../prisma/prisma.service';
+
+export const saleSchema = z.object({
+  source: z.enum(['ERP', 'WEBSITE', 'DESKTOP_APP', 'PHONE', 'MANUAL']).default('ERP'),
+  /** When set, unit prices default to that storefront's listing price after discount. */
+  storefrontId: z.uuid().optional(),
+  customerId: z.uuid().optional(),
+  customer: z.object({ name: z.string().min(1), phone: z.string().optional(), email: z.email().optional() }).optional(),
+  saleDate: z.coerce.date().optional(),
+  items: z
+    .array(
+      z.object({
+        sku: z.string().min(1),
+        quantity: z.number().int().min(1),
+        unitPrice: z.number().min(0).optional(),
+        discount: z.number().min(0).default(0),
+      }),
+    )
+    .min(1),
+  amountPaid: z.number().min(0).default(0),
+  paymentMethod: paymentMethodSchema.optional(),
+  salesPersonId: z.uuid().optional(),
+  notes: z.string().optional(),
+});
+export type SaleInput = z.infer<typeof saleSchema>;
+
+@Injectable()
+export class SalesService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly inventory: InventoryService,
+  ) {}
+
+  /** Records a sale and removes its quantities from stock; fails without changes if any SKU lacks stock. */
+  create(companyId: string, userId: string, input: SaleInput) {
+    return this.prisma.$transaction(async (tx) => {
+      const variants = await this.inventory.variantsBySku(
+        tx,
+        input.items.map((i) => i.sku),
+      );
+
+      let listings = new Map<string, { price: number; discountPercent: number }>();
+      if (input.storefrontId) {
+        const sf = await tx.storefront.findFirst({ where: { id: input.storefrontId, companyId } });
+        if (!sf) throw new BadRequestException('Storefront does not belong to this company');
+        const rows = await tx.storefrontProduct.findMany({
+          where: { storefrontId: sf.id, productId: { in: [...variants.values()].map((v) => v.productId) } },
+        });
+        listings = new Map(rows.map((r) => [r.productId, { price: Number(r.price), discountPercent: Number(r.discountPercent) }]));
+      }
+
+      const lines = input.items.map((i) => {
+        const v = variants.get(i.sku)!;
+        if (v.product.status !== 'ACTIVE') throw new ConflictException(`${i.sku} is not active`);
+        const listing = listings.get(v.productId);
+        const unitPrice = i.unitPrice ?? (listing ? discounted(listing.price, listing.discountPercent) : undefined);
+        if (unitPrice === undefined) throw new BadRequestException(`unitPrice is required for ${i.sku}`);
+        return {
+          variantId: v.id,
+          sku: v.sku,
+          productName: v.product.name,
+          quantity: i.quantity,
+          unitPrice,
+          discount: i.discount,
+          lineTotal: round2(i.quantity * unitPrice - i.discount),
+        };
+      });
+      const subtotal = round2(lines.reduce((s, l) => s + l.quantity * l.unitPrice, 0));
+      const discountTotal = round2(lines.reduce((s, l) => s + l.discount, 0));
+      const total = round2(subtotal - discountTotal);
+
+      let customerId = input.customerId;
+      if (!customerId && input.customer) {
+        customerId = (await tx.customer.create({ data: { companyId, storefrontId: input.storefrontId, ...input.customer } })).id;
+      }
+
+      const seq = await nextCounter(tx, `sale:${companyId}`);
+      const sale = await tx.sale.create({
+        data: {
+          companyId,
+          storefrontId: input.storefrontId,
+          number: `SO-${String(seq).padStart(5, '0')}`,
+          source: input.source,
+          customerId,
+          saleDate: input.saleDate,
+          subtotal,
+          discountTotal,
+          total,
+          amountPaid: input.amountPaid,
+          paymentStatus: paymentStatusFor(total, input.amountPaid),
+          paymentMethod: input.paymentMethod,
+          salesPersonId: input.salesPersonId ?? userId,
+          createdById: userId,
+          notes: input.notes,
+          items: { create: lines },
+        },
+      });
+      if (input.amountPaid > 0 && input.paymentMethod) {
+        await tx.payment.create({ data: { companyId, saleId: sale.id, amount: input.amountPaid, method: input.paymentMethod } });
+      }
+      for (const l of lines) {
+        await this.inventory.stockOut(
+          tx,
+          { variantId: l.variantId, quantity: l.quantity, type: 'SALE', saleId: sale.id, createdById: userId },
+          l.sku,
+        );
+      }
+      return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: saleInclude });
+    });
+  }
+
+  /** Cancels a sale and returns its stock. */
+  cancel(companyId: string, userId: string, id: string, reason?: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const sale = await tx.sale.findFirst({ where: { id, companyId }, include: { items: true } });
+      if (!sale) throw new NotFoundException();
+      if (sale.status === 'CANCELLED') throw new ConflictException('Sale is already cancelled');
+      for (const item of sale.items) {
+        await this.inventory.stockIn(tx, {
+          variantId: item.variantId,
+          quantity: item.quantity,
+          type: 'SALE_CANCELLED',
+          saleId: sale.id,
+          note: reason,
+          createdById: userId,
+        });
+      }
+      await tx.sale.update({
+        where: { id },
+        data: { status: 'CANCELLED', notes: reason ? `${sale.notes ?? ''}\nCancelled: ${reason}`.trim() : sale.notes },
+      });
+      return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
+    });
+  }
+
+  list(companyId: string, page: number, pageSize: number) {
+    return this.prisma.sale.findMany({
+      where: { companyId },
+      include: { customer: { select: { name: true } }, storefront: { select: { name: true } }, salesPerson: { select: { name: true } } },
+      orderBy: { saleDate: 'desc' },
+      ...paginate(page, pageSize),
+    });
+  }
+
+  async get(companyId: string, id: string) {
+    const s = await this.prisma.sale.findFirst({ where: { id, companyId }, include: saleInclude });
+    if (!s) throw new NotFoundException();
+    return s;
+  }
+}
+
+const saleInclude = {
+  customer: true,
+  storefront: { select: { id: true, name: true } },
+  salesPerson: { select: { id: true, name: true } },
+  createdBy: { select: { id: true, name: true } },
+  items: true,
+  payments: true,
+} as const;

@@ -1,0 +1,472 @@
+// Central data model for the multi-brand jewellery ERP.
+// Products and stock are global; everything brand-specific hangs off StorefrontProduct.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────── Companies & storefronts ─────────────────────────
+
+/// A legal business entity (GSTIN, invoice series). One company can run several storefronts.
+model Company {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  slug          String   @unique
+  legalName     String?
+  gstin         String?
+  email         String?
+  phone         String?
+  address       String?
+  invoicePrefix String   @default("INV")
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  storefronts Storefront[]
+  memberships Membership[]
+  suppliers   Supplier[]
+  customers   Customer[]
+  purchases   Purchase[]
+  sales       Sale[]
+  payments    Payment[]
+}
+
+enum BusinessModel {
+  B2B_WHOLESALE
+  B2B_SEMI_WHOLESALE
+  D2C
+}
+
+enum PriceDisplay {
+  ACTUAL_AND_DISCOUNTED
+  DISCOUNTED_ONLY
+  ACTUAL_ONLY
+}
+
+/// A customer-facing brand. Adding a brand = adding a row here, no code change.
+model Storefront {
+  id            String        @id @default(uuid()) @db.Uuid
+  companyId     String        @db.Uuid
+  name          String
+  slug          String        @unique
+  businessModel BusinessModel
+  priceDisplay  PriceDisplay  @default(ACTUAL_AND_DISCOUNTED)
+  defaultMoq    Int           @default(1)
+  /// Branding: logo, colours, fonts, layout variant, homepage sections.
+  theme         Json          @default("{}")
+  /// Commerce and channel settings: payment methods, shipping, SEO, email sender, WhatsApp number.
+  settings      Json          @default("{}")
+  isActive      Boolean       @default(true)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  company   Company             @relation(fields: [companyId], references: [id])
+  domains   StorefrontDomain[]
+  products  StorefrontProduct[]
+  customers Customer[]
+  sales     Sale[]
+
+  @@index([companyId])
+}
+
+model StorefrontDomain {
+  id           String   @id @default(uuid()) @db.Uuid
+  storefrontId String   @db.Uuid
+  hostname     String   @unique
+  isPrimary    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  storefront Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+
+  @@index([storefrontId])
+}
+
+// ───────────────────────── Staff & permissions ─────────────────────────
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  passwordHash String
+  name         String
+  phone        String?
+  isSuperAdmin Boolean  @default(false)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships        Membership[]
+  stockMovements     StockMovement[]
+  purchasesCreated   Purchase[]      @relation("PurchaseCreatedBy")
+  salesCreated       Sale[]          @relation("SaleCreatedBy")
+  salesAsSalesPerson Sale[]          @relation("SaleSalesPerson")
+}
+
+/// A user's access to one company, with per-user permission keys (see src/common/permissions.ts).
+model Membership {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @db.Uuid
+  companyId      String   @db.Uuid
+  isCompanyAdmin Boolean  @default(false)
+  permissions    String[]
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, companyId])
+}
+
+// ───────────────────────── Catalogue ─────────────────────────
+
+model Category {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  slug          String   @unique
+  /// e.g. "RG" → RG001, RG002…
+  skuPrefix     String   @unique
+  skuPadding    Int      @default(3)
+  nextSkuNumber Int      @default(1)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  attributes CategoryAttribute[]
+  products   Product[]
+}
+
+/// Variation available for a category, e.g. Ring → Size, Color, Finish.
+model CategoryAttribute {
+  id         String   @id @default(uuid()) @db.Uuid
+  categoryId String   @db.Uuid
+  name       String
+  /// Allowed values; empty = free text.
+  values     String[]
+  sortOrder  Int      @default(0)
+
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, name])
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+model Product {
+  id          String        @id @default(uuid()) @db.Uuid
+  sku         String        @unique
+  name        String
+  description String?
+  categoryId  String        @db.Uuid
+  status      ProductStatus @default(ACTIVE)
+  /// Default purchase cost per piece.
+  costPrice   Decimal       @default(0) @db.Decimal(12, 2)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  category    Category            @relation(fields: [categoryId], references: [id])
+  variants    ProductVariant[]
+  images      ProductImage[]
+  storefronts StorefrontProduct[]
+
+  @@index([categoryId])
+  @@index([name])
+}
+
+/// Sellable unit. Every product has at least one variant; stock is tracked per variant.
+model ProductVariant {
+  id            String   @id @default(uuid()) @db.Uuid
+  productId     String   @db.Uuid
+  sku           String   @unique
+  /// e.g. {"Size": "8", "Color": "Gold"}
+  attributes    Json     @default("{}")
+  /// Cached on-hand quantity; always changed together with a StockMovement row.
+  stockQuantity Int      @default(0)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  product        Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  stockMovements StockMovement[]
+  purchaseItems  PurchaseItem[]
+  saleItems      SaleItem[]
+
+  @@index([productId])
+}
+
+model ProductImage {
+  id         String   @id @default(uuid()) @db.Uuid
+  productId  String   @db.Uuid
+  url        String
+  storageKey String?
+  alt        String?
+  sortOrder  Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+}
+
+/// Brand-specific listing of a product: own price, discount, MOQ and image selection.
+model StorefrontProduct {
+  id              String   @id @default(uuid()) @db.Uuid
+  storefrontId    String   @db.Uuid
+  productId       String   @db.Uuid
+  /// Actual (list) price on this storefront.
+  price           Decimal  @db.Decimal(12, 2)
+  discountPercent Decimal  @default(0) @db.Decimal(5, 2)
+  /// Overrides Storefront.defaultMoq when set.
+  moq             Int?
+  isVisible       Boolean  @default(true)
+  /// Ordered ProductImage ids to show on this storefront; empty = all images.
+  imageIds        String[]
+  randomizeImages Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  storefront Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  product    Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([storefrontId, productId])
+  @@index([productId])
+}
+
+// ───────────────────────── Inventory ─────────────────────────
+
+enum StockMovementType {
+  PURCHASE
+  SALE
+  SALE_CANCELLED
+  RETURN
+  ADJUSTMENT
+}
+
+/// Append-only ledger of every stock change. Positive = in, negative = out.
+model StockMovement {
+  id          String            @id @default(uuid()) @db.Uuid
+  variantId   String            @db.Uuid
+  type        StockMovementType
+  quantity    Int
+  unitCost    Decimal?          @db.Decimal(12, 2)
+  purchaseId  String?           @db.Uuid
+  saleId      String?           @db.Uuid
+  note        String?
+  createdById String?           @db.Uuid
+  createdAt   DateTime          @default(now())
+
+  variant   ProductVariant @relation(fields: [variantId], references: [id])
+  createdBy User?          @relation(fields: [createdById], references: [id])
+
+  @@index([variantId, createdAt])
+  @@index([createdAt])
+}
+
+// ───────────────────────── Parties ─────────────────────────
+
+model Supplier {
+  id        String   @id @default(uuid()) @db.Uuid
+  companyId String   @db.Uuid
+  name      String
+  phone     String?
+  email     String?
+  gstin     String?
+  address   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company   Company    @relation(fields: [companyId], references: [id])
+  purchases Purchase[]
+
+  @@index([companyId])
+}
+
+enum CustomerType {
+  B2B
+  D2C
+}
+
+model Customer {
+  id           String       @id @default(uuid()) @db.Uuid
+  companyId    String       @db.Uuid
+  /// Set when the customer registered on a storefront.
+  storefrontId String?      @db.Uuid
+  type         CustomerType @default(D2C)
+  name         String
+  phone        String?
+  email        String?
+  gstin        String?
+  address      String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  company    Company     @relation(fields: [companyId], references: [id])
+  storefront Storefront? @relation(fields: [storefrontId], references: [id])
+  sales      Sale[]
+
+  @@index([companyId])
+  @@index([phone])
+}
+
+// ───────────────────────── Purchases & sales ─────────────────────────
+
+enum PaymentStatus {
+  PAID
+  PARTIAL
+  PENDING
+  ON_HOLD
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  CARD
+  CREDIT
+  OTHER
+}
+
+model Purchase {
+  id            String        @id @default(uuid()) @db.Uuid
+  companyId     String        @db.Uuid
+  number        String
+  supplierId    String?       @db.Uuid
+  purchaseDate  DateTime      @default(now())
+  subtotal      Decimal       @db.Decimal(12, 2)
+  total         Decimal       @db.Decimal(12, 2)
+  amountPaid    Decimal       @default(0) @db.Decimal(12, 2)
+  paymentStatus PaymentStatus @default(PENDING)
+  paymentMethod PaymentMethod?
+  notes         String?
+  createdById   String        @db.Uuid
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  company   Company        @relation(fields: [companyId], references: [id])
+  supplier  Supplier?      @relation(fields: [supplierId], references: [id])
+  createdBy User           @relation("PurchaseCreatedBy", fields: [createdById], references: [id])
+  items     PurchaseItem[]
+  payments  Payment[]
+
+  @@unique([companyId, number])
+  @@index([purchaseDate])
+}
+
+model PurchaseItem {
+  id         String  @id @default(uuid()) @db.Uuid
+  purchaseId String  @db.Uuid
+  variantId  String  @db.Uuid
+  quantity   Int
+  unitCost   Decimal @db.Decimal(12, 2)
+  lineTotal  Decimal @db.Decimal(12, 2)
+
+  purchase Purchase       @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  variant  ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@index([purchaseId])
+}
+
+enum SaleSource {
+  ERP
+  WEBSITE
+  DESKTOP_APP
+  PHONE
+  MANUAL
+}
+
+enum SaleStatus {
+  CREATED
+  PROCESSING
+  VERIFIED
+  PACKED
+  SHIPPED
+  COMPLETED
+  CANCELLED
+}
+
+/// A sales order from any source. Stock leaves inventory when the sale is created.
+model Sale {
+  id            String        @id @default(uuid()) @db.Uuid
+  companyId     String        @db.Uuid
+  storefrontId  String?       @db.Uuid
+  number        String
+  source        SaleSource
+  status        SaleStatus    @default(CREATED)
+  customerId    String?       @db.Uuid
+  saleDate      DateTime      @default(now())
+  subtotal      Decimal       @db.Decimal(12, 2)
+  discountTotal Decimal       @default(0) @db.Decimal(12, 2)
+  total         Decimal       @db.Decimal(12, 2)
+  amountPaid    Decimal       @default(0) @db.Decimal(12, 2)
+  paymentStatus PaymentStatus @default(PENDING)
+  paymentMethod PaymentMethod?
+  notes         String?
+  salesPersonId String?       @db.Uuid
+  createdById   String        @db.Uuid
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  company     Company     @relation(fields: [companyId], references: [id])
+  storefront  Storefront? @relation(fields: [storefrontId], references: [id])
+  customer    Customer?   @relation(fields: [customerId], references: [id])
+  salesPerson User?       @relation("SaleSalesPerson", fields: [salesPersonId], references: [id])
+  createdBy   User        @relation("SaleCreatedBy", fields: [createdById], references: [id])
+  items       SaleItem[]
+  payments    Payment[]
+
+  @@unique([companyId, number])
+  @@index([saleDate])
+  @@index([storefrontId])
+}
+
+model SaleItem {
+  id          String  @id @default(uuid()) @db.Uuid
+  saleId      String  @db.Uuid
+  variantId   String  @db.Uuid
+  /// Snapshots so the order never changes when the product does.
+  sku         String
+  productName String
+  quantity    Int
+  unitPrice   Decimal @db.Decimal(12, 2)
+  discount    Decimal @default(0) @db.Decimal(12, 2)
+  lineTotal   Decimal @db.Decimal(12, 2)
+
+  sale    Sale           @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@index([saleId])
+}
+
+model Payment {
+  id         String        @id @default(uuid()) @db.Uuid
+  companyId  String        @db.Uuid
+  saleId     String?       @db.Uuid
+  purchaseId String?       @db.Uuid
+  amount     Decimal       @db.Decimal(12, 2)
+  method     PaymentMethod
+  paidAt     DateTime      @default(now())
+  reference  String?
+  notes      String?
+  createdAt  DateTime      @default(now())
+
+  company  Company   @relation(fields: [companyId], references: [id])
+  sale     Sale?     @relation(fields: [saleId], references: [id])
+  purchase Purchase? @relation(fields: [purchaseId], references: [id])
+
+  @@index([paidAt])
+}
+
+/// Gap-free document numbers per company and type (e.g. sale:<companyId> → 1042).
+model Counter {
+  key   String @id
+  value Int    @default(0)
+}

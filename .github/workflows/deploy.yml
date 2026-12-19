@@ -1,0 +1,82 @@
+# Push to develop → staging (automatic). Push to main → production (waits for approval).
+#
+# The approval gate is the `production` GitHub Environment with required reviewers
+# (Settings → Environments). Its secrets are only released after someone approves.
+name: Deploy API
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-api-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/ganatradeep/multi_brand_jeweller_backend
+  TARGET_ENV: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build image
+    needs: ci
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: tag
+        run: echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          build-args: APP_VERSION=${{ steps.tag.outputs.tag }}
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+            ${{ env.IMAGE }}:${{ env.TARGET_ENV }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to ${{ github.ref_name == 'main' && 'production' || 'staging' }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'production' || 'staging' }}
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_ed25519
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519
+      - name: Upload compose file and scripts
+        run: rsync -az deploy/ "$VPS_USER@$VPS_HOST:/opt/jeweller/$TARGET_ENV/"
+      - name: Log the server in to GitHub Container Registry
+        run: ssh "$VPS_USER@$VPS_HOST" "docker login ghcr.io -u '${{ github.actor }}' --password-stdin" <<< "${{ secrets.GITHUB_TOKEN }}"
+      - name: Back up, migrate, restart, health-check
+        run: ssh "$VPS_USER@$VPS_HOST" "/opt/jeweller/$TARGET_ENV/scripts/deploy.sh $TARGET_ENV api $TAG"
+      - name: Update edge proxy config
+        run: ssh "$VPS_USER@$VPS_HOST" "/opt/jeweller/$TARGET_ENV/scripts/update-edge.sh $TARGET_ENV"

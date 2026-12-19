@@ -1,0 +1,71 @@
+# One copy of this stack runs per environment on the VPS:
+#   /opt/jeweller/production  (ports 3000-3002)
+#   /opt/jeweller/staging     (ports 3100-3102)
+# Caddy (deploy/caddy) is the only thing listening publicly and proxies to these localhost ports.
+# Image tags live in versions.env and are updated by scripts/deploy.sh.
+name: jeweller-${APP_ENV:?set APP_ENV in .env}
+
+x-api: &api
+  image: ${API_IMAGE:-ghcr.io/ganatradeep/multi_brand_jeweller_backend}:${API_TAG:-latest}
+  env_file: .env
+  environment:
+    NODE_ENV: production
+    DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # One-off: applies pending Prisma migrations. Run by scripts/deploy.sh before the API restarts.
+  migrate:
+    <<: *api
+    profiles: [tools]
+    command: ["node_modules/.bin/prisma", "migrate", "deploy"]
+
+  # One-off: creates the first super admin, the four brands and starter categories (idempotent).
+  seed:
+    <<: *api
+    profiles: [tools]
+    command: ["node", "dist/prisma/seed.js"]
+
+  api:
+    <<: *api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${API_PORT:-3000}:3000"
+
+  storefront:
+    image: ${STOREFRONT_IMAGE:-ghcr.io/ganatradeep/multi_brand_jeweller_frontend/storefront}:${STOREFRONT_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:3000
+      ALLOW_BRAND_OVERRIDE: ${ALLOW_BRAND_OVERRIDE:-false}
+    depends_on: [api]
+    ports:
+      - "127.0.0.1:${STOREFRONT_PORT:-3001}:3000"
+
+  admin:
+    image: ${ADMIN_IMAGE:-ghcr.io/ganatradeep/multi_brand_jeweller_frontend/admin}:${ADMIN_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      API_URL: ${PUBLIC_API_URL}
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-3002}:80"
+
+volumes:
+  pgdata:

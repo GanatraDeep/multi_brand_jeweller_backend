@@ -1,0 +1,33 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { AuthModule } from './auth/auth.module';
+import { CatalogModule } from './catalog/catalog.module';
+import { CompaniesModule } from './companies/companies.module';
+import { HealthController } from './health/health.controller';
+import { InventoryModule } from './inventory/inventory.module';
+import { PrismaModule } from './prisma/prisma.module';
+import { ProductsModule } from './products/products.module';
+import { PurchasesModule } from './purchases/purchases.module';
+import { SalesModule } from './sales/sales.module';
+import { StoreModule } from './store/store.module';
+import { StorefrontsModule } from './storefronts/storefronts.module';
+import { UsersModule } from './users/users.module';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true }),
+    PrismaModule,
+    AuthModule,
+    CompaniesModule,
+    StorefrontsModule,
+    UsersModule,
+    CatalogModule,
+    ProductsModule,
+    InventoryModule,
+    PurchasesModule,
+    SalesModule,
+    StoreModule,
+  ],
+  controllers: [HealthController],
+})
+export class AppModule {}
