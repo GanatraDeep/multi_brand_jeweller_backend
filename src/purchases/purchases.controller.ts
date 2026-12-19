@@ -1,6 +1,14 @@
 import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
-import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser, RequirePermission } from '../common/decorators';
+import {
+  AllowCentral,
+  AuthUser,
+  CompanyId,
+  CompanyScope,
+  type CompanyScopeValue,
+  CurrentUser,
+  RequirePermission,
+} from '../common/decorators';
 import { paginationSchema } from '../common/pagination';
 import { type PaymentInput, paymentSchema } from '../common/payments';
 import { PERMISSIONS } from '../common/permissions';
@@ -9,21 +17,30 @@ import { PurchaseInput, purchaseSchema, PurchasesService } from './purchases.ser
 
 const listSchema = paginationSchema.extend({ search: z.string().optional() });
 
-/** Reads: `X-Company-Id` or all visible companies. Writes: `X-Company-Id` or `companyId` in the body. */
+/**
+ * Reads: `X-Company-Id` or all visible companies (central bills included).
+ * Writes: `X-Company-Id` / `companyId` to bill a company, or neither for a central purchase.
+ */
 @Controller('admin/purchases')
 export class PurchasesController {
   constructor(private readonly purchases: PurchasesService) {}
 
   @RequirePermission(PERMISSIONS.purchasesWrite)
+  @AllowCentral()
   @Post()
-  create(@CompanyId() companyId: string, @CurrentUser() user: AuthUser, @Body(new ZodPipe(purchaseSchema)) body: PurchaseInput) {
+  create(
+    @CompanyId() companyId: string | undefined,
+    @CurrentUser() user: AuthUser,
+    @Body(new ZodPipe(purchaseSchema)) body: PurchaseInput,
+  ) {
     return this.purchases.create(companyId, user.id, body);
   }
 
   @RequirePermission(PERMISSIONS.purchasesWrite)
+  @AllowCentral()
   @Post(':id/payments')
   recordPayment(
-    @CompanyId() companyId: string,
+    @CompanyId() companyId: string | undefined,
     @Param('id', ParseUUIDPipe) id: string,
     @Body(new ZodPipe(paymentSchema)) body: PaymentInput,
   ) {

@@ -1,0 +1,318 @@
+import { Injectable } from '@nestjs/common';
+import writeXlsxFile, { type Row } from 'write-excel-file/node';
+import { MediaService } from '../media/media.service';
+import { PrismaService } from '../prisma/prisma.service';
+import type { ProductInput } from '../products/products.schemas';
+import { ProductsService } from '../products/products.service';
+import { headerKey, list, num, readTable, text } from './sheet';
+
+const STATUSES = ['ACTIVE', 'DRAFT', 'ARCHIVED'] as const;
+const URL_RE = /^https?:\/\/\S+$/i;
+
+export interface ProductPreviewRow {
+  row: number;
+  name?: string;
+  category?: string;
+  status: string;
+  costPrice: number;
+  variants: string[];
+  images: string[];
+  prices: { storefront: string; price: number; discountPercent: number }[];
+  errors: string[];
+  warnings: string[];
+  /** Ready to create when there are no errors. */
+  input?: ProductInput;
+}
+
+export interface PurchaseLinePreview {
+  row: number;
+  sku?: string;
+  name?: string;
+  quantity?: number;
+  unitCost?: number;
+  errors: string[];
+  warnings: string[];
+}
+
+const bold = (value: string) => ({ value, fontWeight: 'bold' as const, backgroundColor: '#F3EBDD' });
+
+@Injectable()
+export class ImportsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly products: ProductsService,
+    private readonly media: MediaService,
+  ) {}
+
+  private async storefronts() {
+    return this.prisma.storefront.findMany({ select: { id: true, name: true, slug: true, businessModel: true }, orderBy: { name: 'asc' } });
+  }
+
+  /** Product template: fixed columns, then price, discount and MOQ columns for each storefront, plus a help sheet. */
+  async productTemplate() {
+    const [categories, storefronts] = await Promise.all([
+      this.prisma.category.findMany({ select: { name: true, skuPrefix: true }, orderBy: { name: 'asc' } }),
+      this.storefronts(),
+    ]);
+    const head = ['Name *', 'Category *', 'Description', 'Status', 'Cost price', 'Variant name', 'Variant values', 'Image links'];
+    const sfHead = storefronts.flatMap((s) => [`${s.name} price`, `${s.name} discount %`, `${s.name} MOQ`]);
+    const example: Row = [
+      'Kundan choker set',
+      categories[0]?.name ?? 'Necklaces',
+      'Gold plated kundan choker with matching earrings',
+      'ACTIVE',
+      450,
+      'Size',
+      'Free size',
+      'https://example.com/photos/choker-front.jpg, https://example.com/photos/choker-side.jpg',
+      ...storefronts.flatMap((s, i) => [1200 + i * 100, i === 0 ? 10 : null, s.businessModel === 'B2B_WHOLESALE' ? 6 : null]),
+    ];
+    const help: Row[] = [
+      [bold('Column'), bold('What to enter')],
+      ['Name *', 'Product name as customers see it.'],
+      [
+        'Category *',
+        `One of: ${categories.map((c) => `${c.name} (${c.skuPrefix})`).join(', ') || 'create categories first'}. The SKU is generated from it.`,
+      ],
+      ['Status', 'ACTIVE (default), DRAFT or ARCHIVED.'],
+      ['Cost price', 'Your buying cost per piece, in rupees.'],
+      ['Variant name / values', 'Optional. For example Size and "6, 7, 8" makes three variants: RG012-01, RG012-02 and RG012-03.'],
+      ['Image links', 'Public image links separated by commas. The server downloads each one and stores it as compressed WebP.'],
+      ['<Storefront> price', 'Selling price on that storefront. Leave it empty to keep the product off that storefront.'],
+      ['<Storefront> discount %', 'Optional discount, 0 to 100.'],
+      ['<Storefront> MOQ', 'Optional minimum order quantity (wholesale).'],
+      [],
+      [bold('Storefronts'), bold('Model')],
+      ...storefronts.map((s) => [s.name, s.businessModel] as Row),
+    ];
+    return writeXlsxFile([
+      {
+        sheet: 'Products',
+        data: [[...head, ...sfHead].map(bold), example],
+        columns: [...head, ...sfHead].map((h) => ({ width: Math.max(14, h.length + 4) })),
+        stickyRowsCount: 1,
+      },
+      { sheet: 'Help', data: help, columns: [{ width: 26 }, { width: 110 }] },
+    ]).toBuffer();
+  }
+
+  /** Validates every row without writing anything. */
+  async previewProducts(buffer: Buffer, filename?: string) {
+    const [{ headers, rows }, categories, storefronts, existing] = await Promise.all([
+      readTable(buffer, filename),
+      this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } }),
+      this.storefronts(),
+      this.prisma.product.findMany({ select: { name: true, categoryId: true } }),
+    ]);
+    const keys = new Set(headers.map(headerKey));
+    const missing = ['name', 'category'].filter((k) => !keys.has(k));
+    const catBy = new Map<string, (typeof categories)[number]>();
+    for (const c of categories) {
+      catBy.set(c.name.toLowerCase(), c);
+      catBy.set(c.skuPrefix.toLowerCase(), c);
+    }
+    const sfCols = storefronts.map((s) => {
+      const names = [headerKey(s.name), headerKey(s.slug)];
+      const find = (suffix: string) => names.map((n) => n + suffix).find((k) => keys.has(k));
+      return { s, price: find('price'), discount: find('discount%') ?? find('discount'), moq: find('moq') };
+    });
+    const unknownPriceCols = headers.filter(
+      (h) => /price$/i.test(h.trim()) && !/^cost/i.test(h.trim()) && !sfCols.some((c) => c.price === headerKey(h)),
+    );
+    const seen = new Set(existing.map((p) => `${p.categoryId}:${p.name.toLowerCase()}`));
+
+    const out: ProductPreviewRow[] = rows.map(({ row, cells }) => {
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      const name = text(cells.name);
+      const catText = text(cells.category);
+      const category = catText ? catBy.get(catText.toLowerCase()) : undefined;
+      if (!name) errors.push('Name is missing');
+      if (!catText) errors.push('Category is missing');
+      else if (!category) errors.push(`No category called "${catText}"`);
+      const statusText = (text(cells.status) ?? 'ACTIVE').toUpperCase();
+      const status = STATUSES.find((s) => s === statusText);
+      if (!status) errors.push(`Status must be ACTIVE, DRAFT or ARCHIVED`);
+      const costPrice = num(cells.costprice ?? cells.cost, 'Cost price', errors, { min: 0 }) ?? 0;
+      const variantName = text(cells.variantname);
+      const variantValues = list(cells.variantvalues);
+      if (variantValues.length && !variantName) errors.push('Add a Variant name (for example Size) for the variant values');
+      const images = list(cells.imagelinks ?? cells.images ?? cells.imageurls);
+      const badLinks = images.filter((u) => !URL_RE.test(u));
+      if (badLinks.length) errors.push(`Not a web link: ${badLinks[0]}`);
+      if (images.length > 20) errors.push('At most 20 image links per product');
+
+      const prices: ProductPreviewRow['prices'] = [];
+      const listings: ProductInput['listings'] = [];
+      for (const c of sfCols) {
+        const price = c.price ? num(cells[c.price], `${c.s.name} price`, errors, { min: 0 }) : undefined;
+        if (price === undefined) continue;
+        const discountPercent =
+          (c.discount ? num(cells[c.discount], `${c.s.name} discount`, errors, { min: 0, max: 100 }) : undefined) ?? 0;
+        const moq = c.moq ? num(cells[c.moq], `${c.s.name} MOQ`, errors, { min: 1, int: true }) : undefined;
+        prices.push({ storefront: c.s.name, price, discountPercent });
+        listings.push({
+          storefrontId: c.s.id,
+          price,
+          discountPercent,
+          moq: moq ?? null,
+          isVisible: true,
+          imageUrls: [],
+          randomizeImages: false,
+        });
+      }
+      if (!prices.length && sfCols.some((c) => c.price)) warnings.push('No storefront price, so it will not show on any storefront');
+      if (name && category) {
+        const key = `${category.id}:${name.toLowerCase()}`;
+        if (seen.has(key)) warnings.push(`A product called "${name}" already exists in ${category.name}`);
+        seen.add(key);
+      }
+      const variants = variantName ? variantValues.map((v) => ({ [variantName]: v })) : [];
+      return {
+        row,
+        name,
+        category: category?.name ?? catText,
+        status: status ?? statusText,
+        costPrice,
+        variants: variantValues,
+        images,
+        prices,
+        errors,
+        warnings,
+        input:
+          errors.length || !name || !category || !status
+            ? undefined
+            : {
+                name,
+                description: text(cells.description),
+                categoryId: category.id,
+                status,
+                costPrice,
+                images: images.map((url) => ({ url, alt: name })),
+                variants,
+                listings,
+              },
+      };
+    });
+    return {
+      columnsMissing: missing.map((k) => (k === 'name' ? 'Name' : 'Category')),
+      unknownPriceColumns: unknownPriceCols,
+      storefrontColumns: sfCols.filter((c) => c.price).map((c) => c.s.name),
+      total: out.length,
+      valid: out.filter((r) => !r.errors.length).length,
+      rows: out.map(({ input: _input, ...r }) => r),
+      inputs: out,
+    };
+  }
+
+  /** Creates every valid row; invalid rows are skipped and reported. Image links are stored as WebP when asked. */
+  async importProducts(buffer: Buffer, filename: string | undefined, opts: { downloadImages: boolean; baseUrl: string }) {
+    const preview = await this.previewProducts(buffer, filename);
+    if (preview.columnsMissing.length) return { created: [], failed: [], skipped: preview.total, columnsMissing: preview.columnsMissing };
+    const created: { row: number; id: string; sku: string; name: string; warnings: string[] }[] = [];
+    const failed: { row: number; name?: string; error: string }[] = [];
+    let skipped = 0;
+    for (const r of preview.inputs) {
+      if (!r.input) {
+        skipped++;
+        continue;
+      }
+      const warnings: string[] = [];
+      const input = r.input;
+      if (opts.downloadImages && input.images.length) {
+        input.images = await Promise.all(
+          input.images.map(async (img) => {
+            try {
+              return { ...img, url: (await this.media.importUrl(img.url, opts.baseUrl)).url };
+            } catch (e) {
+              warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
+              return img;
+            }
+          }),
+        );
+      }
+      try {
+        const p = await this.products.create(input);
+        created.push({ row: r.row, id: p.id, sku: p.sku, name: p.name, warnings });
+      } catch (e) {
+        failed.push({ row: r.row, name: input.name, error: (e as Error).message });
+      }
+    }
+    return { created, failed, skipped, columnsMissing: [] as string[] };
+  }
+
+  async purchaseTemplate() {
+    const sample = await this.prisma.productVariant.findMany({
+      take: 2,
+      orderBy: { sku: 'asc' },
+      select: { sku: true, product: { select: { costPrice: true } } },
+    });
+    const rows: Row[] = sample.length ? sample.map((v, i) => [v.sku, 10 * (i + 1), Number(v.product.costPrice)]) : [['RG001', 10, 450]];
+    return writeXlsxFile([
+      {
+        sheet: 'Purchase lines',
+        data: [['SKU *', 'Quantity *', 'Unit cost'].map(bold), ...rows],
+        columns: [{ width: 18 }, { width: 14 }, { width: 14 }],
+        stickyRowsCount: 1,
+      },
+      {
+        sheet: 'Help',
+        data: [
+          [bold('Column'), bold('What to enter')],
+          ['SKU *', 'Product or variant SKU, as printed on the barcode label (for example RG012 or RG012-02).'],
+          ['Quantity *', 'Pieces received.'],
+          ['Unit cost', "Cost per piece. Leave empty to use the product's cost price."],
+        ],
+        columns: [{ width: 16 }, { width: 100 }],
+      },
+    ]).toBuffer();
+  }
+
+  /** Reads purchase lines (SKU, quantity, unit cost) and checks each SKU; the bill itself is saved from the purchase form. */
+  async previewPurchaseLines(buffer: Buffer, filename?: string) {
+    const { headers, rows } = await readTable(buffer, filename);
+    const keys = new Set(headers.map(headerKey));
+    const columnsMissing = [
+      ['sku', 'SKU'],
+      ['quantity', 'Quantity'],
+    ]
+      .filter(([k]) => !keys.has(k) && !(k === 'quantity' && keys.has('qty')))
+      .map(([, l]) => l);
+    const skus = [...new Set(rows.map((r) => text(r.cells.sku)?.toUpperCase()).filter((s): s is string => !!s))];
+    const variants = await this.prisma.productVariant.findMany({
+      where: { sku: { in: skus, mode: 'insensitive' } },
+      select: { sku: true, attributes: true, product: { select: { name: true, costPrice: true } } },
+    });
+    const bySku = new Map(variants.map((v) => [v.sku.toUpperCase(), v]));
+    const counts = new Map<string, number>();
+    const lines: PurchaseLinePreview[] = rows.map(({ row, cells }) => {
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      const skuText = text(cells.sku)?.toUpperCase();
+      const v = skuText ? bySku.get(skuText) : undefined;
+      if (!skuText) errors.push('SKU is missing');
+      else if (!v) errors.push(`No product with SKU ${skuText}`);
+      const quantity = num(cells.quantity ?? cells.qty, 'Quantity', errors, { min: 1, int: true });
+      if (quantity === undefined && !errors.some((e) => e.startsWith('Quantity'))) errors.push('Quantity is missing');
+      let unitCost = num(cells.unitcost ?? cells.cost ?? cells.rate, 'Unit cost', errors, { min: 0 });
+      if (unitCost === undefined && v) {
+        unitCost = Number(v.product.costPrice);
+        warnings.push(`Unit cost taken from the product: ₹${unitCost}`);
+      }
+      if (skuText) counts.set(skuText, (counts.get(skuText) ?? 0) + 1);
+      const attrs = v ? Object.values((v.attributes ?? {}) as Record<string, string>).join(' / ') : '';
+      return {
+        row,
+        sku: v?.sku ?? skuText,
+        name: v ? `${v.product.name}${attrs ? ` (${attrs})` : ''}` : undefined,
+        quantity,
+        unitCost,
+        errors,
+        warnings,
+      };
+    });
+    for (const l of lines)
+      if (l.sku && (counts.get(l.sku.toUpperCase()) ?? 0) > 1) l.warnings.push('This SKU appears on more than one row');
+    return { columnsMissing, total: lines.length, valid: lines.filter((l) => !l.errors.length).length, lines };
+  }
+}

@@ -114,14 +114,28 @@ model Membership {
   userId         String   @db.Uuid
   companyId      String   @db.Uuid
   isCompanyAdmin Boolean  @default(false)
+  /// A role's permissions apply on top of these extra, per-member permissions.
+  roleId         String?  @db.Uuid
   permissions    String[]
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
   user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role    Role?   @relation(fields: [roleId], references: [id], onDelete: SetNull)
 
   @@unique([userId, companyId])
+}
+
+/// A named set of permissions, e.g. "Sales", assigned to members per company. Editing a role updates everyone who has it.
+model Role {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String       @unique
+  description String?
+  permissions String[]
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  memberships Membership[]
 }
 
 // ───────────────────────── Catalogue ─────────────────────────
@@ -278,7 +292,8 @@ model StockMovement {
 
 model Supplier {
   id        String   @id @default(uuid()) @db.Uuid
-  companyId String   @db.Uuid
+  /// Null for suppliers shared by every company (central purchasing).
+  companyId String?  @db.Uuid
   name      String
   phone     String?
   email     String?
@@ -287,7 +302,7 @@ model Supplier {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  company   Company    @relation(fields: [companyId], references: [id])
+  company   Company?   @relation(fields: [companyId], references: [id], onDelete: Restrict)
   purchases Purchase[]
 
   @@index([companyId])
@@ -340,7 +355,8 @@ enum PaymentMethod {
 
 model Purchase {
   id            String        @id @default(uuid()) @db.Uuid
-  companyId     String        @db.Uuid
+  /// Null for a central purchase: stock is shared, so a bill only needs a company when it belongs in that company's books.
+  companyId     String?       @db.Uuid
   number        String
   supplierId    String?       @db.Uuid
   purchaseDate  DateTime      @default(now())
@@ -354,12 +370,13 @@ model Purchase {
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
 
-  company   Company        @relation(fields: [companyId], references: [id])
+  company   Company?       @relation(fields: [companyId], references: [id], onDelete: Restrict)
   supplier  Supplier?      @relation(fields: [supplierId], references: [id])
   createdBy User           @relation("PurchaseCreatedBy", fields: [createdById], references: [id])
   items     PurchaseItem[]
   payments  Payment[]
 
+  /// Company bills are numbered PUR-00001 per company; central bills CPUR-00001 from their own counter.
   @@unique([companyId, number])
   @@index([purchaseDate])
 }
@@ -467,7 +484,8 @@ model SaleItem {
 
 model Payment {
   id         String        @id @default(uuid()) @db.Uuid
-  companyId  String        @db.Uuid
+  /// Null for payments on central purchases.
+  companyId  String?       @db.Uuid
   saleId     String?       @db.Uuid
   purchaseId String?       @db.Uuid
   amount     Decimal       @db.Decimal(12, 2)
@@ -477,7 +495,7 @@ model Payment {
   notes      String?
   createdAt  DateTime      @default(now())
 
-  company  Company   @relation(fields: [companyId], references: [id])
+  company  Company?  @relation(fields: [companyId], references: [id], onDelete: Restrict)
   sale     Sale?     @relation(fields: [saleId], references: [id])
   purchase Purchase? @relation(fields: [purchaseId], references: [id])
 

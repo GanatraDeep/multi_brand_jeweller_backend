@@ -1,0 +1,80 @@
+import {
+  BadRequestException,
+  Controller,
+  Get,
+  Header,
+  Post,
+  Query,
+  Req,
+  StreamableFile,
+  UploadedFile,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Request } from 'express';
+import { z } from 'zod';
+import { AllowCentral, RequirePermission } from '../common/decorators';
+import { PERMISSIONS } from '../common/permissions';
+import { ZodPipe } from '../common/zod.pipe';
+import { baseUrl } from '../media/media.controller';
+import { ImportsService } from './imports.service';
+import { MAX_IMPORT_BYTES } from './sheet';
+
+type Upload = { buffer: Buffer; originalname?: string } | undefined;
+const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const fileInterceptor = FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_BYTES } });
+const importQuery = z.object({ downloadImages: z.enum(['true', 'false']).default('true') });
+
+function need(file: Upload) {
+  if (!file) throw new BadRequestException('Attach an .xlsx or .csv file in the "file" field');
+  return file;
+}
+
+/** Bulk import from Excel (.xlsx) or CSV: download a template, preview with row-by-row errors, then import. */
+@Controller('admin/import')
+export class ImportsController {
+  constructor(private readonly imports: ImportsService) {}
+
+  @RequirePermission(PERMISSIONS.productsRead)
+  @Get('products/template')
+  @Header('Content-Type', XLSX)
+  @Header('Content-Disposition', 'attachment; filename="ratnakosh-products-template.xlsx"')
+  async productTemplate() {
+    return new StreamableFile(await this.imports.productTemplate());
+  }
+
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Post('products/preview')
+  @UseInterceptors(fileInterceptor)
+  async previewProducts(@UploadedFile() file: Upload) {
+    const f = need(file);
+    const { inputs: _inputs, ...preview } = await this.imports.previewProducts(f.buffer, f.originalname);
+    return preview;
+  }
+
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Post('products')
+  @UseInterceptors(fileInterceptor)
+  importProducts(@UploadedFile() file: Upload, @Query(new ZodPipe(importQuery)) q: z.infer<typeof importQuery>, @Req() req: Request) {
+    const f = need(file);
+    return this.imports.importProducts(f.buffer, f.originalname, { downloadImages: q.downloadImages === 'true', baseUrl: baseUrl(req) });
+  }
+
+  @RequirePermission(PERMISSIONS.purchasesRead)
+  @Get('purchase-lines/template')
+  @Header('Content-Type', XLSX)
+  @Header('Content-Disposition', 'attachment; filename="ratnakosh-purchase-lines-template.xlsx"')
+  async purchaseTemplate() {
+    return new StreamableFile(await this.imports.purchaseTemplate());
+  }
+
+  /** Checks the lines and returns them for the purchase form; nothing is saved here. */
+  @RequirePermission(PERMISSIONS.purchasesWrite)
+  @AllowCentral()
+  @Post('purchase-lines/preview')
+  @UseInterceptors(fileInterceptor)
+  previewPurchaseLines(@UploadedFile() file: Upload) {
+    const f = need(file);
+    return this.imports.previewPurchaseLines(f.buffer, f.originalname);
+  }
+}

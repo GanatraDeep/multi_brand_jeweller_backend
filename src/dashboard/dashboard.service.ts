@@ -16,8 +16,11 @@ export class DashboardService {
     const companyFilter = scope.companyIds
       ? Prisma.sql`AND s."companyId" IN (${Prisma.join(scope.companyIds.map((id) => Prisma.sql`${id}::uuid`))})`
       : Prisma.empty;
+    // Central purchases (no company) count in the "All brands" view only.
     const purchaseCompanyFilter = scope.companyIds
-      ? Prisma.sql`AND p."companyId" IN (${Prisma.join(scope.companyIds.map((id) => Prisma.sql`${id}::uuid`))})`
+      ? Prisma.sql`AND (p."companyId" IN (${Prisma.join(scope.companyIds.map((id) => Prisma.sql`${id}::uuid`))})${
+          scope.includeCentral ? Prisma.sql` OR p."companyId" IS NULL` : Prisma.empty
+        })`
       : Prisma.empty;
 
     const [totals, purchases, outstanding, payable, byDay, byStorefront, topProducts, stock, lowStock, outOfStock] = await Promise.all([

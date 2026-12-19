@@ -10,7 +10,7 @@ import { MAX_UPLOAD_BYTES, MediaService } from './media.service';
 const importSchema = z.object({ url: z.url() });
 
 /** Where browsers reach /media: MEDIA_PUBLIC_URL in production, otherwise the host this request came to. */
-function baseUrl(req: Request) {
+export function baseUrl(req: Request) {
   return process.env.MEDIA_PUBLIC_URL ?? `${req.protocol}://${req.get('host')}`;
 }
 

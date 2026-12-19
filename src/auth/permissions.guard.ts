@@ -1,6 +1,6 @@
 import { BadRequestException, CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { AuthUser, REQUIRED_PERMISSION, SUPER_ADMIN_ONLY } from '../common/decorators';
+import { ALLOW_CENTRAL, AuthUser, REQUIRED_PERMISSION, SUPER_ADMIN_ONLY } from '../common/decorators';
 import type { Permission } from '../common/permissions';
 
 /** Company-scoped permissions use these permission prefixes; others (catalogue) are global. */
@@ -45,12 +45,17 @@ export class PermissionsGuard implements CanActivate {
       req.companyIds = [companyId];
       return true;
     }
-    if (!isRead) throw new BadRequestException('Choose a company: send X-Company-Id or companyId');
+    if (!isRead && !this.reflector.getAllAndOverride<boolean>(ALLOW_CENTRAL, targets)) {
+      throw new BadRequestException('Choose a company: send X-Company-Id or companyId');
+    }
+    // A read across all companies, or a central write (allowed to anyone holding the permission in some company).
     if (user.isSuperAdmin) {
       req.companyIds = undefined; // all companies
       return true;
     }
-    const allowed = user.memberships.filter((m) => m.isCompanyAdmin || m.permissions.includes(permission)).map((m) => m.companyId);
+    const allowed = user.memberships
+      .filter((m) => m.isCompanyAdmin || hasPermission(user, permission, m.companyId))
+      .map((m) => m.companyId);
     if (!allowed.length) throw new ForbiddenException(`Missing permission ${permission}`);
     req.companyIds = allowed;
     return true;

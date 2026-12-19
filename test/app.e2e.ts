@@ -12,7 +12,9 @@ import { createServer, type Server } from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readSheet } from 'read-excel-file/node';
 import sharp from 'sharp';
+import writeXlsxFile from 'write-excel-file/node';
 import { AppModule } from '../src/app.module';
 import { setupApp } from '../src/app.setup';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -41,7 +43,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -251,5 +253,137 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const ring = res.body.items.find((p: { sku: string }) => p.sku === 'RG001');
     expect(ring).toMatchObject({ price: 90, compareAtPrice: 100, moq: 10, inStock: true });
     expect(ring.images).toEqual([{ url: 'https://img.test/2.jpg', alt: 'Gold ring' }]);
+  });
+  it('records central purchases that show only in the all-brands view', async () => {
+    const res = await http()
+      .post('/admin/purchases')
+      .set(auth())
+      .send({ supplierName: 'Central Karigar', items: [{ sku: 'RG002', quantity: 4, unitCost: 25 }] })
+      .expect(201);
+    expect(res.body).toMatchObject({ number: 'CPUR-00001', company: null, total: '100', paymentStatus: 'PENDING' });
+    const all = await http().get('/admin/purchases').set(auth()).expect(200);
+    expect(all.body.items.map((p: { number: string }) => p.number).sort()).toEqual(['CPUR-00001', 'PUR-00001']);
+    const one = await http().get('/admin/purchases').set(auth()).set({ 'X-Company-Id': companyId }).expect(200);
+    expect(one.body.items.map((p: { number: string }) => p.number)).toEqual(['PUR-00001']);
+    // A central bill takes no company when paying it.
+    const paid = await http().post(`/admin/purchases/${res.body.id}/payments`).set(auth()).send({ amount: 40, method: 'UPI' }).expect(201);
+    expect(paid.body).toMatchObject({ amountPaid: '40', paymentStatus: 'PARTIAL' });
+    const dash = await http().get('/admin/dashboard').set(auth()).query({ days: 7 }).expect(200);
+    expect(dash.body.payable).toBe(60);
+  });
+
+  it('grants permissions through roles assigned per brand', async () => {
+    const roles = await http().get('/admin/roles').set(auth()).expect(200);
+    expect(roles.body.map((r: { name: string }) => r.name)).toEqual(['Catalogue', 'Sales', 'Warehouse']);
+    const role = await http()
+      .post('/admin/roles')
+      .set(auth())
+      .send({ name: 'Viewer', permissions: ['products.read'] })
+      .expect(201);
+    await http().post('/admin/roles').set(auth()).send({ name: 'Viewer', permissions: [] }).expect(409);
+
+    const user = await http()
+      .post('/admin/users')
+      .set(auth())
+      .send({ email: 'staff@test.local', name: 'Staff', password: 'secret123' })
+      .expect(201);
+    const set = await http()
+      .put(`/admin/users/${user.body.id}/memberships`)
+      .set(auth())
+      .send([{ companyId, roleId: role.body.id, permissions: [] }])
+      .expect(200);
+    expect(set.body.memberships[0].role.name).toBe('Viewer');
+
+    const login = await http().post('/auth/login').send({ email: 'staff@test.local', password: 'secret123' }).expect(200);
+    const staff = { Authorization: `Bearer ${login.body.accessToken}` };
+    await http().get('/admin/products').set(staff).expect(200);
+    await http().get('/admin/sales').set(staff).expect(403);
+    // Editing the role updates everyone who has it.
+    await http()
+      .patch(`/admin/roles/${role.body.id}`)
+      .set(auth())
+      .send({ permissions: ['products.read', 'sales.read'] })
+      .expect(200);
+    await http().get('/admin/sales').set(staff).expect(200);
+    await http().delete(`/admin/roles/${role.body.id}`).set(auth()).expect(204);
+    await http().get('/admin/products').set(staff).expect(403);
+  });
+  it('builds an import template with a price column per storefront', async () => {
+    const res = await http()
+      .get('/admin/import/products/template')
+      .set(auth())
+      .buffer(true)
+      .parse((r, cb) => {
+        const chunks: Buffer[] = [];
+        r.on('data', (c: Buffer) => chunks.push(c));
+        r.on('end', () => cb(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+    expect(res.headers['content-type']).toContain('spreadsheetml');
+    const rows = await readSheet(res.body as Buffer);
+    expect(rows[0]).toEqual(expect.arrayContaining(['Name *', 'Category *', 'Fezy Fashion price', 'Fezy Fashion discount %']));
+  });
+
+  it('previews and imports products from Excel, skipping rows with errors', async () => {
+    const file = await writeXlsxFile([
+      [
+        'Name *',
+        'Category *',
+        'Cost price',
+        'Variant name',
+        'Variant values',
+        'Fezy Fashion price',
+        'Fezy Fashion discount %',
+        'Fezy Fashion MOQ',
+      ],
+      ['Ruby ring', 'Rings', 300, 'Size', '6, 7, 8', 900, 5, 12],
+      [null, null, null, null, null, null, null, null],
+      ['Pearl ring', 'RG', '₹ 1,250', null, null, null, null, null],
+      ['Bad ring', 'Bangles', 'abc', null, null, 120, 150, null],
+    ]).toBuffer();
+    const preview = await http().post('/admin/import/products/preview').set(auth()).attach('file', file, 'products.xlsx').expect(201);
+    expect(preview.body).toMatchObject({ total: 3, valid: 2, storefrontColumns: ['Fezy Fashion'], columnsMissing: [] });
+    const bad = preview.body.rows.find((r: { row: number }) => r.row === 5);
+    expect(bad.errors).toEqual([
+      'No category called "Bangles"',
+      'Cost price "abc" is not a number',
+      'Fezy Fashion discount must be at most 100',
+    ]);
+    expect(preview.body.rows[1]).toMatchObject({
+      row: 4,
+      costPrice: 1250,
+      warnings: ['No storefront price, so it will not show on any storefront'],
+    });
+
+    const done = await http()
+      .post('/admin/import/products')
+      .query({ downloadImages: 'false' })
+      .set(auth())
+      .attach('file', file, 'products.xlsx')
+      .expect(201);
+    expect(done.body).toMatchObject({ skipped: 1, failed: [] });
+    expect(done.body.created.map((c: { sku: string }) => c.sku)).toEqual(['RG003', 'RG004']);
+    const ruby = await http().get(`/admin/products/${done.body.created[0].id}`).set(auth()).expect(200);
+    expect(ruby.body.variants.map((v: { sku: string }) => v.sku)).toEqual(['RG003-01', 'RG003-02', 'RG003-03']);
+    expect(ruby.body.storefronts[0]).toMatchObject({ price: '900', discountPercent: '5', moq: 12 });
+  });
+
+  it('reads purchase lines from a CSV and checks each SKU', async () => {
+    const csv = 'SKU,Quantity,Unit cost\nrg001,5,48\nRG002,2.5,\nZZ999,1,10\nRG003-02,3,\n';
+    const res = await http()
+      .post('/admin/import/purchase-lines/preview')
+      .set(auth())
+      .attach('file', Buffer.from(csv), 'lines.csv')
+      .expect(201);
+    expect(res.body).toMatchObject({ total: 4, valid: 2, columnsMissing: [] });
+    expect(res.body.lines[0]).toMatchObject({ sku: 'RG001', name: 'Gold ring', quantity: 5, unitCost: 48, errors: [] });
+    expect(res.body.lines[1].errors).toEqual(['Quantity must be a whole number']);
+    expect(res.body.lines[2].errors).toEqual(['No product with SKU ZZ999']);
+    expect(res.body.lines[3]).toMatchObject({
+      sku: 'RG003-02',
+      name: 'Ruby ring (7)',
+      unitCost: 300,
+      warnings: ['Unit cost taken from the product: ₹300'],
+    });
   });
 });

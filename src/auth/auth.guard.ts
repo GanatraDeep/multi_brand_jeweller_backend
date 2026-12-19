@@ -31,7 +31,9 @@ export class AuthGuard implements CanActivate {
 
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
-      include: { memberships: { select: { companyId: true, isCompanyAdmin: true, permissions: true } } },
+      include: {
+        memberships: { select: { companyId: true, isCompanyAdmin: true, permissions: true, role: { select: { permissions: true } } } },
+      },
     });
     if (!user?.isActive) throw new UnauthorizedException();
 
@@ -40,7 +42,12 @@ export class AuthGuard implements CanActivate {
       email: user.email,
       name: user.name,
       isSuperAdmin: user.isSuperAdmin,
-      memberships: user.memberships,
+      // A member's effective permissions are their role's plus any extra ones granted directly.
+      memberships: user.memberships.map((m) => ({
+        companyId: m.companyId,
+        isCompanyAdmin: m.isCompanyAdmin,
+        permissions: [...new Set([...(m.role?.permissions ?? []), ...m.permissions])],
+      })),
     };
     req.user = authUser;
     return true;

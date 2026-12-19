@@ -13,7 +13,9 @@ const userSelect = {
   phone: true,
   isSuperAdmin: true,
   isActive: true,
-  memberships: { select: { companyId: true, isCompanyAdmin: true, permissions: true } },
+  memberships: {
+    select: { companyId: true, isCompanyAdmin: true, roleId: true, permissions: true, role: { select: { id: true, name: true } } },
+  },
 } as const;
 
 const createUserSchema = z.object({
@@ -30,6 +32,8 @@ const membershipsSchema = z.array(
   z.object({
     companyId: z.uuid(),
     isCompanyAdmin: z.boolean().default(false),
+    /** The member's role in this company; `permissions` are extras on top of it. */
+    roleId: z.uuid().nullable().optional(),
     permissions: z.array(z.enum(ALL_PERMISSIONS as [Permission, ...Permission[]])).default([]),
   }),
 );
