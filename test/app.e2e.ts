@@ -33,7 +33,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -157,6 +157,27 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(res.body.salesByDay.at(-1).total).toBe(270);
     expect(res.body.stock).toMatchObject({ pieces: 7, value: 350 });
     expect(res.body.salesByStorefront.map((r: { name: string }) => r.name).sort()).toEqual(['Direct (ERP / phone)', 'Fezy Fashion']);
+  });
+
+  it('keeps one default label template and validates designs', async () => {
+    const list = await http().get('/admin/label-templates').set(auth()).expect(200);
+    expect(list.body).toHaveLength(1);
+    expect(list.body[0]).toMatchObject({ isDefault: true });
+    const config = { ...list.body[0].config, widthMm: 38, fields: [{ key: 'barcode', show: true, size: 8, bold: false }] };
+    const created = await http().post('/admin/label-templates').set(auth()).send({ name: 'Small', config, isDefault: true }).expect(201);
+    const after = await http().get('/admin/label-templates').set(auth()).expect(200);
+    expect(after.body.map((t: { name: string; isDefault: boolean }) => [t.name, t.isDefault])).toEqual([
+      ['Small', true],
+      ['Standard 50 × 25 mm', false],
+    ]);
+    await http()
+      .post('/admin/label-templates')
+      .set(auth())
+      .send({ name: 'Bad', config: { ...config, fields: [{ key: 'colour' }] } })
+      .expect(400);
+    await http().delete(`/admin/label-templates/${created.body.id}`).set(auth()).expect(200);
+    const last = await http().get('/admin/label-templates').set(auth()).expect(200);
+    expect(last.body).toEqual([expect.objectContaining({ name: 'Standard 50 × 25 mm', isDefault: true })]);
   });
 
   it('serves the brand catalogue to the storefront', async () => {

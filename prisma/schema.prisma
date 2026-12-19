@@ -487,3 +487,15 @@ model Counter {
   key   String @id
   value Int    @default(0)
 }
+
+/// Barcode label designs. The owner chooses the fields, their order and the label size;
+/// staff print with the default template unless they pick another.
+model LabelTemplate {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  /// { widthMm, heightMm, sheet, columns, paddingMm, align, priceStorefrontId, fields: [...] }
+  config    Json
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}

@@ -6,6 +6,7 @@ import { CompaniesModule } from './companies/companies.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { HealthController } from './health/health.controller';
 import { InventoryModule } from './inventory/inventory.module';
+import { LabelsModule } from './labels/labels.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProductsModule } from './products/products.module';
 import { PurchasesModule } from './purchases/purchases.module';
@@ -29,6 +30,7 @@ import { UsersModule } from './users/users.module';
     SalesModule,
     StoreModule,
     DashboardModule,
+    LabelsModule,
   ],
   controllers: [HealthController],
 })
