@@ -1,6 +1,7 @@
 import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser, RequirePermission } from '../common/decorators';
+import { type PaymentInput, paymentSchema } from '../common/payments';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
 import { ORDER_FLOW, SaleInput, SaleQuery, saleQuerySchema, saleSchema, SalesService } from './sales.service';
@@ -43,6 +44,16 @@ export class SalesController {
     @Body(new ZodPipe(statusSchema)) body: z.infer<typeof statusSchema>,
   ) {
     return this.sales.advance(companyId, user.id, id, body.status, body.note);
+  }
+
+  @RequirePermission(PERMISSIONS.salesWrite)
+  @Post(':id/payments')
+  recordPayment(
+    @CompanyId() companyId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodPipe(paymentSchema)) body: PaymentInput,
+  ) {
+    return this.sales.recordPayment(companyId, id, body);
   }
 
   @RequirePermission(PERMISSIONS.salesRead)

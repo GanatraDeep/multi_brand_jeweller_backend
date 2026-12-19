@@ -73,7 +73,13 @@ export class StoreController {
     const sf = await this.storefront(h);
     return this.prisma.category.findMany({
       where: { isActive: true, products: { some: { status: 'ACTIVE', storefronts: { some: { storefrontId: sf.id, isVisible: true } } } } },
-      select: { id: true, name: true, slug: true, attributes: { select: { name: true, values: true }, orderBy: { sortOrder: 'asc' } } },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        imageUrl: true,
+        attributes: { select: { name: true, values: true }, orderBy: { sortOrder: 'asc' } },
+      },
       orderBy: { name: 'asc' },
     });
   }

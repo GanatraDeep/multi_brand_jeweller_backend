@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestj
 import { z } from 'zod';
 import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser, RequirePermission } from '../common/decorators';
 import { paginationSchema } from '../common/pagination';
+import { type PaymentInput, paymentSchema } from '../common/payments';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
 import { PurchaseInput, purchaseSchema, PurchasesService } from './purchases.service';
@@ -17,6 +18,16 @@ export class PurchasesController {
   @Post()
   create(@CompanyId() companyId: string, @CurrentUser() user: AuthUser, @Body(new ZodPipe(purchaseSchema)) body: PurchaseInput) {
     return this.purchases.create(companyId, user.id, body);
+  }
+
+  @RequirePermission(PERMISSIONS.purchasesWrite)
+  @Post(':id/payments')
+  recordPayment(
+    @CompanyId() companyId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodPipe(paymentSchema)) body: PaymentInput,
+  ) {
+    return this.purchases.recordPayment(companyId, id, body);
   }
 
   @RequirePermission(PERMISSIONS.purchasesRead)

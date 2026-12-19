@@ -1,10 +1,10 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
 import { CompanyScopeValue, companyWhere } from '../common/decorators';
 import { round2 } from '../common/money';
 import type { Prisma } from '../generated/prisma/client';
 import { paginate } from '../common/pagination';
-import { paymentMethodSchema, paymentStatusFor } from '../common/payments';
+import { type PaymentInput, paymentMethodSchema, paymentStatusFor } from '../common/payments';
 import { InventoryService } from '../inventory/inventory.service';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
@@ -107,6 +107,22 @@ export class PurchasesService {
     return { items, total, page, pageSize };
   }
 
+  /** Records a payment made to the supplier against this bill; refuses more than is due. */
+  recordPayment(companyId: string, id: string, p: PaymentInput) {
+    return this.prisma.$transaction(async (tx) => {
+      const bill = await tx.purchase.findFirst({ where: { id, companyId } });
+      if (!bill) throw new NotFoundException();
+      const due = round2(Number(bill.total) - Number(bill.amountPaid));
+      if (round2(p.amount) > due) throw new ConflictException(`Only ₹${due} is due on this bill`);
+      const paid = round2(Number(bill.amountPaid) + p.amount);
+      await tx.payment.create({
+        data: { companyId, purchaseId: id, amount: p.amount, method: p.method, reference: p.reference, notes: p.notes },
+      });
+      await tx.purchase.update({ where: { id }, data: { amountPaid: paid, paymentStatus: paymentStatusFor(Number(bill.total), paid) } });
+      return tx.purchase.findUniqueOrThrow({ where: { id }, include: purchaseInclude });
+    });
+  }
+
   async get(scope: CompanyScopeValue, id: string) {
     const p = await this.prisma.purchase.findFirst({ where: { id, ...companyWhere(scope) }, include: purchaseInclude });
     if (!p) throw new NotFoundException();
@@ -119,4 +135,5 @@ const purchaseInclude = {
   supplier: true,
   createdBy: { select: { id: true, name: true } },
   items: { include: { variant: { select: { sku: true, product: { select: { name: true } } } } } },
+  payments: { orderBy: { paidAt: 'asc' } },
 } as const;

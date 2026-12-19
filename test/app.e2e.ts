@@ -8,7 +8,13 @@ import { Test } from '@nestjs/testing';
 import bcrypt from 'bcryptjs';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import sharp from 'sharp';
 import { AppModule } from '../src/app.module';
+import { setupApp } from '../src/app.setup';
 import { PrismaService } from '../src/prisma/prisma.service';
 
 const dbUrl = process.env.TEST_DATABASE_URL;
@@ -25,8 +31,10 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
   beforeAll(async () => {
     process.env.DATABASE_URL = dbUrl;
     process.env.JWT_SECRET = 'test-secret';
+    process.env.UPLOAD_DIR = mkdtempSync(join(tmpdir(), 'uploads-'));
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
+    setupApp(app);
     await app.init();
 
     const prisma = app.get(PrismaService);
@@ -178,6 +186,63 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await http().delete(`/admin/label-templates/${created.body.id}`).set(auth()).expect(200);
     const last = await http().get('/admin/label-templates').set(auth()).expect(200);
     expect(last.body).toEqual([expect.objectContaining({ name: 'Standard 50 × 25 mm', isDefault: true })]);
+  });
+
+  it('records payments against an order and refuses more than is due', async () => {
+    const list = await http().get('/admin/sales').set(auth()).query({ search: 'SO-00001' }).expect(200);
+    const sale = list.body.items[0];
+    const due = Number(sale.total) - Number(sale.amountPaid);
+    await http()
+      .post(`/admin/sales/${sale.id}/payments`)
+      .set(auth())
+      .send({ companyId, amount: due + 1, method: 'UPI' })
+      .expect(409);
+    const res = await http()
+      .post(`/admin/sales/${sale.id}/payments`)
+      .set(auth())
+      .send({ companyId, amount: due, method: 'UPI', reference: 'UTR123' })
+      .expect(201);
+    expect(res.body.paymentStatus).toBe('PAID');
+    expect(res.body.payments.at(-1)).toMatchObject({ method: 'UPI', reference: 'UTR123' });
+    const customers = await http().get('/admin/customers').set(auth()).expect(200);
+    expect(customers.body.items[0]).toMatchObject({ name: 'Walk-in', orders: 1 });
+  });
+
+  it('stores uploads and imported links as compressed WebP', async () => {
+    const png = await sharp({ create: { width: 3000, height: 1500, channels: 3, background: '#c9a45f' } })
+      .png()
+      .toBuffer();
+    const up = await http().post('/admin/media').set(auth()).attach('file', png, 'big.png').expect(201);
+    expect(up.body).toMatchObject({ width: 2000, height: 1000 });
+    expect(up.body.url).toMatch(/\/media\/\d{4}\/\d{2}\/[0-9a-f-]+\.webp$/);
+    const path = new URL(up.body.url).pathname;
+    const file = await http().get(path).expect(200);
+    expect(file.headers['content-type']).toBe('image/webp');
+    expect((await sharp(file.body).metadata()).format).toBe('webp');
+    await http().post('/admin/media').set(auth()).attach('file', Buffer.from('not an image'), 'x.txt').expect(400);
+
+    // A private address is refused unless explicitly allowed (local development).
+    const server: Server = createServer((_req, res) => {
+      res.setHeader('content-type', 'image/png');
+      res.end(png);
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    await http()
+      .post('/admin/media/import')
+      .set(auth())
+      .send({ url: `http://127.0.0.1:${port}/a.png` })
+      .expect(400);
+    process.env.ALLOW_PRIVATE_MEDIA_URLS = 'true';
+    const imported = await http()
+      .post('/admin/media/import')
+      .set(auth())
+      .send({ url: `http://127.0.0.1:${port}/a.png` })
+      .expect(201);
+    delete process.env.ALLOW_PRIVATE_MEDIA_URLS;
+    server.close();
+    expect(imported.body.url).toMatch(/\.webp$/);
+    expect(imported.body.bytes).toBeLessThan(imported.body.originalBytes);
   });
 
   it('serves the brand catalogue to the storefront', async () => {

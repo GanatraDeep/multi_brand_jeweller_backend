@@ -81,6 +81,33 @@ export class ProductsService {
     return this.get(id);
   }
 
+  /**
+   * Sets the product's images in order. Images kept by URL keep their id (so brand listings
+   * that pick specific images stay intact); removed images are dropped from every listing too.
+   */
+  async setImages(productId: string, images: { url: string; alt?: string }[]) {
+    await this.get(productId);
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.productImage.findMany({ where: { productId } });
+      const keep = new Set(images.map((i) => i.url));
+      const removed = existing.filter((e) => !keep.has(e.url)).map((e) => e.id);
+      if (removed.length) {
+        await tx.productImage.deleteMany({ where: { id: { in: removed } } });
+        const listings = await tx.storefrontProduct.findMany({ where: { productId } });
+        for (const l of listings) {
+          const imageIds = l.imageIds.filter((id) => !removed.includes(id));
+          if (imageIds.length !== l.imageIds.length) await tx.storefrontProduct.update({ where: { id: l.id }, data: { imageIds } });
+        }
+      }
+      for (const [sortOrder, img] of images.entries()) {
+        const found = existing.find((e) => e.url === img.url);
+        if (found) await tx.productImage.update({ where: { id: found.id }, data: { sortOrder, alt: img.alt ?? found.alt } });
+        else await tx.productImage.create({ data: { productId, url: img.url, alt: img.alt, sortOrder } });
+      }
+    });
+    return this.get(productId);
+  }
+
   /** Creates or replaces this product's listing on one storefront (price, discount, MOQ, images). */
   async upsertListing(productId: string, listing: ListingInput) {
     const images = await this.prisma.productImage.findMany({ where: { productId } });

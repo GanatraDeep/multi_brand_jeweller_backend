@@ -6,6 +6,10 @@ import { ZodPipe } from '../common/zod.pipe';
 import { listingSchema, ListingInput, ProductInput, productQuerySchema, productSchema, updateProductSchema } from './products.schemas';
 import { ProductsService } from './products.service';
 
+const imagesSchema = z.object({
+  images: z.array(z.object({ url: z.url(), alt: z.string().max(200).optional() })).max(20),
+});
+
 @Controller('admin/products')
 export class ProductsController {
   constructor(private readonly products: ProductsService) {}
@@ -32,6 +36,12 @@ export class ProductsController {
   @Patch(':id')
   update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(updateProductSchema)) body: z.infer<typeof updateProductSchema>) {
     return this.products.update(id, body);
+  }
+
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Put(':id/images')
+  setImages(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(imagesSchema)) body: z.infer<typeof imagesSchema>) {
+    return this.products.setImages(id, body.images);
   }
 
   /**

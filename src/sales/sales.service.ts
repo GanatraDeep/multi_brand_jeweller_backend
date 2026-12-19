@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { CompanyScopeValue, companyWhere } from '../common/decorators';
 import { discounted, round2 } from '../common/money';
 import { paginate } from '../common/pagination';
-import { paymentMethodSchema, paymentStatusFor } from '../common/payments';
+import { type PaymentInput, paymentMethodSchema, paymentStatusFor } from '../common/payments';
 import type { Prisma, SaleStatus } from '../generated/prisma/client';
 import { InventoryService } from '../inventory/inventory.service';
 import { nextCounter } from '../prisma/counters';
@@ -138,6 +138,30 @@ export class SalesService {
       await tx.sale.update({
         where: { id },
         data: { status: 'CANCELLED', notes: reason ? `${sale.notes ?? ''}\nCancelled: ${reason}`.trim() : sale.notes },
+      });
+      return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
+    });
+  }
+
+  /** Records money received against an order; refuses more than is due. */
+  recordPayment(companyId: string, id: string, p: PaymentInput) {
+    return this.prisma.$transaction(async (tx) => {
+      const sale = await tx.sale.findFirst({ where: { id, companyId } });
+      if (!sale) throw new NotFoundException();
+      if (sale.status === 'CANCELLED') throw new ConflictException('This order is cancelled');
+      const due = round2(Number(sale.total) - Number(sale.amountPaid));
+      if (round2(p.amount) > due) throw new ConflictException(`Only ₹${due} is due on this order`);
+      const paid = round2(Number(sale.amountPaid) + p.amount);
+      await tx.payment.create({
+        data: { companyId, saleId: id, amount: p.amount, method: p.method, reference: p.reference, notes: p.notes },
+      });
+      await tx.sale.update({
+        where: { id },
+        data: {
+          amountPaid: paid,
+          paymentStatus: paymentStatusFor(Number(sale.total), paid),
+          paymentMethod: sale.paymentMethod ?? p.method,
+        },
       });
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     });

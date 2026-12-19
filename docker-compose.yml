@@ -22,6 +22,10 @@ x-api: &api
     CORS_ORIGINS: http://localhost:5173
     SEED_ADMIN_EMAIL: admin@example.com
     SEED_ADMIN_PASSWORD: change-me
+    # Lets "import image from link" reach images on your own computer while testing.
+    ALLOW_PRIVATE_MEDIA_URLS: "true"
+  volumes:
+    - uploads:/app/uploads
 
 services:
   postgres:
@@ -79,3 +83,4 @@ services:
 
 volumes:
   pgdata:
+  uploads:

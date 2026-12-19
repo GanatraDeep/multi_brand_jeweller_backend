@@ -134,6 +134,8 @@ model Category {
   skuPrefix     String   @unique
   skuPadding    Int      @default(3)
   nextSkuNumber Int      @default(1)
+  /// Cover image for the category (shown on storefronts and in the admin).
+  imageUrl      String?
   isActive      Boolean  @default(true)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt

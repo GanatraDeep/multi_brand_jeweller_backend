@@ -11,6 +11,10 @@ x-api: &api
   environment:
     NODE_ENV: production
     DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    # Image links point here (https://api.example.com/media/…).
+    MEDIA_PUBLIC_URL: ${PUBLIC_API_URL}
+  volumes:
+    - uploads:/app/uploads
   depends_on:
     postgres:
       condition: service_healthy
@@ -69,3 +73,4 @@ services:
 
 volumes:
   pgdata:
+  uploads:

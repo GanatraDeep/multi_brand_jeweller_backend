@@ -20,6 +20,7 @@ const categorySchema = z.object({
     .transform((s) => s.toUpperCase()),
   skuPadding: z.number().int().min(1).max(8).optional(),
   isActive: z.boolean().optional(),
+  imageUrl: z.url().nullable().optional(),
   attributes: z.array(attributeSchema).optional(),
 });
 
