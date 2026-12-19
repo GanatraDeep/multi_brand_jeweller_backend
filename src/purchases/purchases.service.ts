@@ -91,7 +91,7 @@ export class PurchasesService {
 
   async list(scope: CompanyScopeValue, page: number, pageSize: number, search?: string) {
     const where: Prisma.PurchaseWhereInput = {
-      ...companyOrCentralWhere(scope),
+      ...companyOrCentralWhere(withCentral(scope)),
       ...(search
         ? {
             AND: [
@@ -139,11 +139,17 @@ export class PurchasesService {
   }
 
   async get(scope: CompanyScopeValue, id: string) {
-    const p = await this.prisma.purchase.findFirst({ where: { id, ...companyOrCentralWhere(scope) }, include: purchaseInclude });
+    const p = await this.prisma.purchase.findFirst({
+      where: { id, ...companyOrCentralWhere(withCentral(scope)) },
+      include: purchaseInclude,
+    });
     if (!p) throw new NotFoundException();
     return p;
   }
 }
+
+/** Central bills fill the shared stock every brand sells from, so they are listed in every brand's view. */
+const withCentral = (scope: CompanyScopeValue): CompanyScopeValue => ({ ...scope, includeCentral: true });
 
 const purchaseInclude = {
   company: { select: { id: true, name: true } },

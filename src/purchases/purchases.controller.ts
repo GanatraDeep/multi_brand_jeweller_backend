@@ -18,7 +18,7 @@ import { PurchaseInput, purchaseSchema, PurchasesService } from './purchases.ser
 const listSchema = paginationSchema.extend({ search: z.string().optional() });
 
 /**
- * Reads: `X-Company-Id` or all visible companies (central bills included).
+ * Reads: `X-Company-Id` or all visible companies; central bills are always listed.
  * Writes: `X-Company-Id` / `companyId` to bill a company, or neither for a central purchase.
  */
 @Controller('admin/purchases')

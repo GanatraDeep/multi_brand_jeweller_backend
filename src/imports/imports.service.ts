@@ -284,6 +284,12 @@ export class ImportsService {
       select: { sku: true, attributes: true, product: { select: { name: true, costPrice: true } } },
     });
     const bySku = new Map(variants.map((v) => [v.sku.toUpperCase(), v]));
+    // A product SKU whose product has variants (RG012 → RG012-01…) gets a pointer to the variant SKUs.
+    const parents = await this.prisma.product.findMany({
+      where: { sku: { in: skus.filter((s) => !bySku.has(s)), mode: 'insensitive' } },
+      select: { sku: true, variants: { select: { sku: true }, orderBy: { sku: 'asc' }, take: 3 } },
+    });
+    const variantHint = new Map(parents.map((p) => [p.sku.toUpperCase(), p.variants.map((v) => v.sku)]));
     const counts = new Map<string, number>();
     const lines: PurchaseLinePreview[] = rows.map(({ row, cells }) => {
       const errors: string[] = [];
@@ -291,6 +297,8 @@ export class ImportsService {
       const skuText = text(cells.sku)?.toUpperCase();
       const v = skuText ? bySku.get(skuText) : undefined;
       if (!skuText) errors.push('SKU is missing');
+      else if (!v && variantHint.get(skuText)?.length)
+        errors.push(`${skuText} has variants: use a variant SKU such as ${variantHint.get(skuText)!.join(', ')}`);
       else if (!v) errors.push(`No product with SKU ${skuText}`);
       const quantity = num(cells.quantity ?? cells.qty, 'Quantity', errors, { min: 1, int: true });
       if (quantity === undefined && !errors.some((e) => e.startsWith('Quantity'))) errors.push('Quantity is missing');

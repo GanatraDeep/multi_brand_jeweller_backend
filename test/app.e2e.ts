@@ -254,7 +254,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(ring).toMatchObject({ price: 90, compareAtPrice: 100, moq: 10, inStock: true });
     expect(ring.images).toEqual([{ url: 'https://img.test/2.jpg', alt: 'Gold ring' }]);
   });
-  it('records central purchases that show only in the all-brands view', async () => {
+  it('records central purchases, listed with every brand but counted on the all-brands dashboard only', async () => {
     const res = await http()
       .post('/admin/purchases')
       .set(auth())
@@ -264,12 +264,14 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const all = await http().get('/admin/purchases').set(auth()).expect(200);
     expect(all.body.items.map((p: { number: string }) => p.number).sort()).toEqual(['CPUR-00001', 'PUR-00001']);
     const one = await http().get('/admin/purchases').set(auth()).set({ 'X-Company-Id': companyId }).expect(200);
-    expect(one.body.items.map((p: { number: string }) => p.number)).toEqual(['PUR-00001']);
+    expect(one.body.items.map((p: { number: string }) => p.number).sort()).toEqual(['CPUR-00001', 'PUR-00001']);
     // A central bill takes no company when paying it.
     const paid = await http().post(`/admin/purchases/${res.body.id}/payments`).set(auth()).send({ amount: 40, method: 'UPI' }).expect(201);
     expect(paid.body).toMatchObject({ amountPaid: '40', paymentStatus: 'PARTIAL' });
     const dash = await http().get('/admin/dashboard').set(auth()).query({ days: 7 }).expect(200);
     expect(dash.body.payable).toBe(60);
+    const brandDash = await http().get('/admin/dashboard').set(auth()).set({ 'X-Company-Id': companyId }).query({ days: 7 }).expect(200);
+    expect(brandDash.body.payable).toBe(0);
   });
 
   it('grants permissions through roles assigned per brand', async () => {
@@ -369,13 +371,14 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
   });
 
   it('reads purchase lines from a CSV and checks each SKU', async () => {
-    const csv = 'SKU,Quantity,Unit cost\nrg001,5,48\nRG002,2.5,\nZZ999,1,10\nRG003-02,3,\n';
+    const csv = 'SKU,Quantity,Unit cost\nrg001,5,48\nRG002,2.5,\nZZ999,1,10\nRG003-02,3,\nRG003,1,1\n';
     const res = await http()
       .post('/admin/import/purchase-lines/preview')
       .set(auth())
       .attach('file', Buffer.from(csv), 'lines.csv')
       .expect(201);
-    expect(res.body).toMatchObject({ total: 4, valid: 2, columnsMissing: [] });
+    expect(res.body).toMatchObject({ total: 5, valid: 2, columnsMissing: [] });
+    expect(res.body.lines[4].errors).toEqual(['RG003 has variants: use a variant SKU such as RG003-01, RG003-02, RG003-03']);
     expect(res.body.lines[0]).toMatchObject({ sku: 'RG001', name: 'Gold ring', quantity: 5, unitCost: 48, errors: [] });
     expect(res.body.lines[1].errors).toEqual(['Quantity must be a whole number']);
     expect(res.body.lines[2].errors).toEqual(['No product with SKU ZZ999']);
