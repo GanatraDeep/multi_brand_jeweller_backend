@@ -7,12 +7,24 @@ import { PrismaService } from '../prisma/prisma.service';
 const companySchema = z.object({
   name: z.string().min(1),
   slug: z.string().regex(/^[a-z0-9-]+$/),
-  legalName: z.string().optional(),
-  gstin: z.string().optional(),
-  email: z.email().optional(),
-  phone: z.string().optional(),
-  address: z.string().optional(),
-  invoicePrefix: z.string().min(1).max(10).optional(),
+  legalName: z.string().nullable().optional(),
+  gstin: z
+    .string()
+    .regex(/^[0-9]{2}[A-Z0-9]{13}$/, 'GSTIN is 15 characters, starting with the state code')
+    .nullable()
+    .optional(),
+  email: z.email().nullable().optional(),
+  phone: z.string().nullable().optional(),
+  address: z.string().max(500).nullable().optional(),
+  invoicePrefix: z
+    .string()
+    .regex(/^[A-Za-z0-9-]{1,6}$/, 'Use up to 6 letters or digits')
+    .optional(),
+  state: z.string().max(60).nullable().optional(),
+  gstRate: z.number().min(0).max(28).optional(),
+  hsnCode: z.string().max(10).optional(),
+  bankDetails: z.string().max(500).nullable().optional(),
+  invoiceTerms: z.string().max(1000).nullable().optional(),
   isActive: z.boolean().optional(),
 });
 

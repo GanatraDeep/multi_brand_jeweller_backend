@@ -43,7 +43,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","Attendance","Employee" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -717,5 +717,109 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     });
     expect(res.body.lines[2].errors).toEqual(['No category called Nope', 'Unit cost is missing for the new product']);
     expect(res.body.lines[3].errors).toEqual(['Give a SKU, or a new product name and category']);
+  });
+
+  it('raises one GST invoice per order, numbered per financial year', async () => {
+    await http()
+      .patch(`/admin/companies/${companyId}`)
+      .set(auth())
+      .send({ legalName: 'Fezy Fashion LLP', gstin: '24ABCDE1234F1Z5', state: 'Gujarat', gstRate: 3 })
+      .expect(200);
+    const sale = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set({ 'X-Company-Id': companyId })
+      .send({
+        storefrontId,
+        customer: { name: 'Asha Traders' },
+        items: [{ sku: 'RG001', quantity: 1 }],
+        amountPaid: 50,
+        paymentMethod: 'UPI',
+      })
+      .expect(201);
+    const total = Number(sale.body.total);
+
+    const inv = await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: sale.body.id }).expect(201);
+    expect(inv.body.number).toMatch(/^INV\/\d{2}-\d{2}\/00001$/);
+    expect(inv.body).toMatchObject({ interState: false, status: 'PARTIAL', billTo: { name: 'Asha Traders' } });
+    const taxable = Math.round(((total * 100) / 103) * 100) / 100;
+    expect(Number(inv.body.taxableValue)).toBeCloseTo(taxable, 2);
+    expect(Number(inv.body.cgst) + Number(inv.body.sgst)).toBeCloseTo(total - taxable, 2);
+    await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: sale.body.id }).expect(409);
+
+    const sale2 = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set({ 'X-Company-Id': companyId })
+      .send({ storefrontId, items: [{ sku: 'RG001', quantity: 1 }] })
+      .expect(201);
+    const inv2 = await http()
+      .post('/admin/invoices')
+      .set(auth())
+      .send({ companyId, saleId: sale2.body.id, placeOfSupply: 'Maharashtra', billTo: { name: 'Mumbai Store', gstin: '27ABCDE1234F1Z5' } })
+      .expect(201);
+    expect(inv2.body.number).toMatch(/00002$/);
+    expect(Number(inv2.body.igst)).toBeGreaterThan(0);
+    expect(Number(inv2.body.cgst)).toBe(0);
+
+    await http().patch(`/admin/invoices/${inv2.body.id}`).set(auth()).send({ companyId, onHold: true }).expect(200);
+    const held = await http().get('/admin/invoices').set(auth()).query({ status: 'ON_HOLD' }).expect(200);
+    expect(held.body.items.map((i: { id: string }) => i.id)).toEqual([inv2.body.id]);
+    const file = await http().get(`/admin/invoices/${inv.body.id}/xlsx`).set(auth()).expect(200);
+    expect(file.headers['content-type']).toContain('spreadsheetml');
+  });
+
+  it('keeps employees and a monthly attendance register with estimated pay', async () => {
+    const emp = await http()
+      .post('/admin/hr/employees')
+      .set(auth())
+      .send({ companyId, name: 'Rahul', department: 'Sales', monthlySalary: 31000, allowances: 1000, deductions: 500 })
+      .expect(201);
+    expect(emp.body.code).toBe('EMP001');
+    await http().post('/admin/hr/employees').set(auth()).send({ companyId, name: 'Dup', code: 'emp001' }).expect(409);
+
+    await http()
+      .put('/admin/hr/attendance')
+      .set(auth())
+      .send({
+        companyId,
+        entries: [
+          { employeeId: emp.body.id, date: '2026-12-01', status: 'PRESENT', inTime: '10:02', outTime: '19:15' },
+          { employeeId: emp.body.id, date: '2026-12-02', status: 'HALF_DAY' },
+          { employeeId: emp.body.id, date: '2026-12-03', status: 'ABSENT' },
+          { employeeId: emp.body.id, date: '2026-12-04', status: 'PAID_LEAVE' },
+        ],
+      })
+      .expect(200);
+    await http()
+      .put('/admin/hr/attendance')
+      .set(auth())
+      .send({ companyId, entries: [{ employeeId: emp.body.id, date: '2026-12-03', status: null }] })
+      .expect(200);
+    const reg = await http().get('/admin/hr/attendance').set(auth()).query({ month: '2026-12' }).expect(200);
+    expect(reg.body.days).toHaveLength(31);
+    const row = reg.body.employees[0];
+    expect(row.records['2026-12-01']).toMatchObject({ status: 'PRESENT', inTime: '10:02' });
+    expect(row.records['2026-12-03']).toBeUndefined();
+    // 2.5 payable days of 31 at ₹31,000 = ₹2,500, + 1,000 allowances − 500 deductions.
+    expect(row.summary).toMatchObject({ PRESENT: 1, HALF_DAY: 1, PAID_LEAVE: 1, payableDays: 2.5, earned: 2500, estimatedPay: 3000 });
+
+    // Staff without hr.manage can't see the register; a linked login sees only their own month, without pay.
+    await http().post('/admin/users').set(auth()).send({ email: 'rahul@test.local', name: 'Rahul', password: 'secret123' }).expect(201);
+    const users = (await http().get('/admin/users').set(auth())).body as { id: string; email: string }[];
+    const rahulUser = users.find((u) => u.email === 'rahul@test.local')!;
+    await http()
+      .put(`/admin/users/${rahulUser.id}/memberships`)
+      .set(auth())
+      .send([{ companyId, permissions: ['sales.read'] }])
+      .expect(200);
+    const login = await http().post('/auth/login').send({ email: 'rahul@test.local', password: 'secret123' }).expect(200);
+    const rahul = { Authorization: `Bearer ${login.body.accessToken}` };
+    await http().get('/admin/hr/me/attendance').set(rahul).expect(404);
+    await http().patch(`/admin/hr/employees/${emp.body.id}`).set(auth()).send({ companyId, userId: rahulUser.id }).expect(200);
+    await http().get('/admin/hr/attendance').set(rahul).expect(403);
+    const mine = await http().get('/admin/hr/me/attendance').set(rahul).query({ month: '2026-12' }).expect(200);
+    expect(mine.body.employees[0].summary).toMatchObject({ PRESENT: 1, payableDays: 2.5 });
+    expect(mine.body.employees[0].summary.estimatedPay).toBeUndefined();
   });
 });

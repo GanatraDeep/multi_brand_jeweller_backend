@@ -4,7 +4,7 @@ import { ALLOW_CENTRAL, AuthUser, REQUIRED_PERMISSION, SUPER_ADMIN_ONLY } from '
 import type { Permission } from '../common/permissions';
 
 /** Company-scoped permissions use these permission prefixes; others (catalogue) are global. */
-const COMPANY_SCOPED = ['purchases.', 'sales.', 'users.'];
+const COMPANY_SCOPED = ['purchases.', 'sales.', 'users.', 'hr.'];
 
 export function hasPermission(user: AuthUser, permission: Permission, companyId?: string): boolean {
   if (user.isSuperAdmin) return true;

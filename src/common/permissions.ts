@@ -12,6 +12,8 @@ export const PERMISSIONS = {
   salesRead: 'sales.read',
   salesWrite: 'sales.write',
   usersManage: 'users.manage',
+  /** Employees, attendance and pay. */
+  hrManage: 'hr.manage',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];

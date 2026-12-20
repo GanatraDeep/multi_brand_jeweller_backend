@@ -242,4 +242,5 @@ const saleInclude = {
   items: true,
   payments: true,
   events: { include: { user: { select: { name: true } } }, orderBy: { createdAt: 'asc' } },
+  invoice: { select: { id: true, number: true } },
 } as const;
