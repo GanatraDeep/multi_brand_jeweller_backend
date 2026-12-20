@@ -33,6 +33,9 @@ model Company {
   invoiceTerms  String?
   /// HSN code printed on invoice lines (7117: imitation jewellery).
   hsnCode       String   @default("7117")
+  /// How tax works for this company: { scheme: GST | CUSTOM | NONE, registrationLabel, documentTitle, components: [{ name, rate }] }.
+  /// GST uses gstRate and splits into CGST + SGST or IGST; CUSTOM applies each component (e.g. VAT 5%) to the taxable value.
+  taxConfig     Json     @default("{}")
   isActive      Boolean  @default(true)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -62,26 +65,29 @@ enum PriceDisplay {
 
 /// A customer-facing brand. Adding a brand = adding a row here, no code change.
 model Storefront {
-  id            String        @id @default(uuid()) @db.Uuid
-  companyId     String        @db.Uuid
-  name          String
-  slug          String        @unique
-  businessModel BusinessModel
-  priceDisplay  PriceDisplay  @default(ACTUAL_AND_DISCOUNTED)
-  defaultMoq    Int           @default(1)
+  id                String        @id @default(uuid()) @db.Uuid
+  companyId         String        @db.Uuid
+  name              String
+  slug              String        @unique
+  businessModel     BusinessModel
+  priceDisplay      PriceDisplay  @default(ACTUAL_AND_DISCOUNTED)
+  defaultMoq        Int           @default(1)
   /// Branding: logo, colours, fonts, layout variant, homepage sections.
-  theme         Json          @default("{}")
+  theme             Json          @default("{}")
   /// Commerce and channel settings: payment methods, shipping, SEO, email sender, WhatsApp number.
-  settings      Json          @default("{}")
-  isActive      Boolean       @default(true)
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
+  settings          Json          @default("{}")
+  isActive          Boolean       @default(true)
+  /// Invoice layout for this brand's orders; null uses the default template.
+  invoiceTemplateId String?       @db.Uuid
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
 
-  company   Company             @relation(fields: [companyId], references: [id])
-  domains   StorefrontDomain[]
-  products  StorefrontProduct[]
-  customers Customer[]
-  sales     Sale[]
+  company         Company             @relation(fields: [companyId], references: [id])
+  invoiceTemplate InvoiceTemplate?    @relation(fields: [invoiceTemplateId], references: [id], onDelete: SetNull)
+  domains         StorefrontDomain[]
+  products        StorefrontProduct[]
+  customers       Customer[]
+  sales           Sale[]
 
   @@index([companyId])
 }
@@ -616,6 +622,10 @@ model Invoice {
   cgst          Decimal  @default(0) @db.Decimal(12, 2)
   sgst          Decimal  @default(0) @db.Decimal(12, 2)
   igst          Decimal  @default(0) @db.Decimal(12, 2)
+  /// Every tax line as printed: [{ name, rate, amount }] (CGST/SGST/IGST for GST, or e.g. VAT).
+  taxes         Json     @default("[]")
+  /// "Tax invoice", "Bill of supply", "VAT invoice"…
+  title         String   @default("Tax invoice")
   total         Decimal  @db.Decimal(12, 2)
   onHold        Boolean  @default(false)
   notes         String?
@@ -697,4 +707,18 @@ model Attendance {
 
   @@unique([employeeId, date])
   @@index([date])
+}
+
+/// A printable invoice design. Brands pick one (Storefront.invoiceTemplateId); the default covers the rest.
+model InvoiceTemplate {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String
+  /// CLASSIC | MODERN | MINIMAL | THERMAL
+  layout      String
+  /// Paper, colours, logo, which sections show, custom texts (see src/invoices/invoice-template.ts).
+  settings    Json         @default("{}")
+  isDefault   Boolean      @default(false)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  storefronts Storefront[]
 }

@@ -43,7 +43,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","Attendance","Employee" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -821,5 +821,78 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const mine = await http().get('/admin/hr/me/attendance').set(rahul).query({ month: '2026-12' }).expect(200);
     expect(mine.body.employees[0].summary).toMatchObject({ PRESENT: 1, payableDays: 2.5 });
     expect(mine.body.employees[0].summary.estimatedPay).toBeUndefined();
+  });
+
+  it("uses other tax schemes and the brand's invoice template", async () => {
+    const company = { 'X-Company-Id': companyId };
+    await http()
+      .patch(`/admin/companies/${companyId}`)
+      .set(auth())
+      .send({ gstin: 'VAT-778899', taxConfig: { scheme: 'GST' } })
+      .expect(400);
+    await http()
+      .patch(`/admin/companies/${companyId}`)
+      .set(auth())
+      .send({
+        gstin: 'VAT-778899',
+        taxConfig: {
+          scheme: 'CUSTOM',
+          registrationLabel: 'VAT No',
+          documentTitle: 'VAT invoice',
+          components: [
+            { name: 'VAT', rate: 5 },
+            { name: 'Levy', rate: 1 },
+          ],
+        },
+      })
+      .expect(200);
+    const sale = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set(company)
+      .send({ storefrontId, items: [{ sku: 'RG001', quantity: 1 }] })
+      .expect(201);
+    const inv = await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: sale.body.id }).expect(201);
+    const total = Number(sale.body.total);
+    expect(inv.body).toMatchObject({ title: 'VAT invoice', taxRate: '6', seller: { registrationLabel: 'VAT No', gstin: 'VAT-778899' } });
+    expect(inv.body.taxes.map((t: { name: string }) => t.name)).toEqual(['VAT', 'Levy']);
+    const taxSum = inv.body.taxes.reduce((s: number, t: { amount: number }) => s + t.amount, 0);
+    expect(Number(inv.body.taxableValue) + taxSum).toBeCloseTo(total, 2);
+    expect(inv.body.template).toMatchObject({ name: 'Classic', layout: 'CLASSIC' });
+
+    // Templates: built-ins exist, the owner can add one, customise it and give it to a brand.
+    const list = await http().get('/admin/invoice-templates').set(auth()).expect(200);
+    expect(list.body.map((t: { layout: string }) => t.layout)).toEqual(['CLASSIC', 'MODERN', 'MINIMAL', 'THERMAL']);
+    const mine = await http()
+      .post('/admin/invoice-templates')
+      .set(auth())
+      .send({ name: 'Fezy wholesale', layout: 'MODERN', settings: { accentColor: '#123456', showHsn: false, footerNote: 'No returns' } })
+      .expect(201);
+    expect(mine.body.settings).toMatchObject({ accentColor: '#123456', showHsn: false, showSku: true, paper: 'A4' });
+    await http()
+      .put('/admin/invoice-templates/assignments')
+      .set(auth())
+      .send({ assignments: [{ storefrontId, templateId: mine.body.id }] })
+      .expect(200);
+    const again = await http().get(`/admin/invoices/${inv.body.id}`).set(auth()).expect(200);
+    expect(again.body.template).toMatchObject({ name: 'Fezy wholesale', settings: { footerNote: 'No returns' } });
+    const classic = list.body[0];
+    await http().delete(`/admin/invoice-templates/${classic.id}`).set(auth()).expect(400);
+    await http().delete(`/admin/invoice-templates/${mine.body.id}`).set(auth()).expect(204);
+    expect((await http().get(`/admin/invoices/${inv.body.id}`).set(auth())).body.template.name).toBe('Classic');
+
+    await http()
+      .patch(`/admin/companies/${companyId}`)
+      .set(auth())
+      .send({ taxConfig: { scheme: 'NONE' } })
+      .expect(200);
+    const sale2 = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set(company)
+      .send({ storefrontId, items: [{ sku: 'RG001', quantity: 1 }] })
+      .expect(201);
+    const plain = await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: sale2.body.id }).expect(201);
+    expect(plain.body).toMatchObject({ title: 'Bill of supply', taxes: [], taxRate: '0' });
   });
 });

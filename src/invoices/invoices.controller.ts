@@ -4,13 +4,14 @@ import writeXlsxFile, { type Row } from 'write-excel-file/node';
 import { z } from 'zod';
 import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
+import type { TaxLine } from './tax';
 import { ZodPipe } from '../common/zod.pipe';
 import {
   type CreateInvoiceInput,
   createInvoiceSchema,
   InvoicesService,
   invoiceQuerySchema,
-  splitGst,
+  splitInclusive,
   updateInvoiceSchema,
 } from './invoices.service';
 
@@ -56,7 +57,7 @@ export class InvoicesController {
     const inv = await this.invoices.get(scope, id);
     const rate = Number(inv.taxRate);
     const lines: Row[] = inv.sale.items.map((i, n) => {
-      const t = splitGst(Number(i.lineTotal), rate, inv.interState);
+      const t = splitInclusive(Number(i.lineTotal), rate);
       return [
         n + 1,
         i.sku,
@@ -65,16 +66,29 @@ export class InvoicesController {
         Number(i.unitPrice),
         Number(i.discount),
         t.taxableValue,
-        t.cgst + t.sgst + t.igst,
+        t.tax,
         Number(i.lineTotal),
       ].map((value) => ({ value }));
     });
     const billTo = inv.billTo as { name: string; gstin?: string | null };
+    const taxes = inv.taxes as unknown as TaxLine[];
     const buf = await writeXlsxFile([
       {
         sheet: 'Invoice',
         data: [
-          head(['Invoice', 'Date', 'Order', 'Bill to', 'GSTIN', 'Taxable value', 'CGST', 'SGST', 'IGST', 'Total', 'Paid', 'Due', 'Status']),
+          head([
+            'Invoice',
+            'Date',
+            'Order',
+            'Bill to',
+            'Tax number',
+            'Taxable value',
+            ...taxes.map((t) => `${t.name} ${t.rate}%`),
+            'Total',
+            'Paid',
+            'Due',
+            'Status',
+          ]),
           [
             inv.number,
             inv.invoiceDate,
@@ -82,9 +96,7 @@ export class InvoicesController {
             billTo.name,
             billTo.gstin ?? '',
             Number(inv.taxableValue),
-            Number(inv.cgst),
-            Number(inv.sgst),
-            Number(inv.igst),
+            ...taxes.map((t) => t.amount),
             Number(inv.total),
             Number(inv.sale.amountPaid),
             inv.amountDue,
@@ -92,11 +104,11 @@ export class InvoicesController {
           ].map((value) => ({ value })),
         ],
         dateFormat: 'dd/mm/yyyy',
-        columns: Array.from({ length: 13 }, () => ({ width: 16 })),
+        columns: Array.from({ length: 10 + taxes.length }, () => ({ width: 16 })),
       },
       {
         sheet: 'Items',
-        data: [head(['#', 'SKU', 'Item', 'Qty', 'Rate', 'Discount', 'Taxable value', `GST ${rate}%`, 'Amount']), ...lines],
+        data: [head(['#', 'SKU', 'Item', 'Qty', 'Rate', 'Discount', 'Taxable value', `Tax ${rate}%`, 'Amount']), ...lines],
         columns: [{ width: 5 }, { width: 14 }, { width: 34 }, ...Array.from({ length: 6 }, () => ({ width: 14 }))],
         stickyRowsCount: 1,
       },

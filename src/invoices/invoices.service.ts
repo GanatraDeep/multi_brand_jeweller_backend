@@ -6,6 +6,9 @@ import { paginate } from '../common/pagination';
 import type { Prisma } from '../generated/prisma/client';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
+import { ensureBuiltIns } from './invoice-templates.controller';
+import { readTemplateSettings } from './invoice-template';
+import { computeTax, readTaxConfig } from './tax';
 
 const party = z.object({
   name: z.string().min(1).max(200),
@@ -51,12 +54,10 @@ export function financialYear(date: Date) {
   return `${yy(start)}-${yy(start + 1)}`;
 }
 
-/** Splits a GST-inclusive amount into taxable value and tax, as CGST + SGST or IGST. */
-export function splitGst(total: number, rate: number, interState: boolean) {
+/** Taxable value and total tax inside a tax-inclusive amount at a combined rate (for item lines). */
+export function splitInclusive(total: number, rate: number) {
   const taxableValue = rate > 0 ? round2((total * 100) / (100 + rate)) : round2(total);
-  const tax = round2(total - taxableValue);
-  const cgst = interState ? 0 : round2(tax / 2);
-  return { taxableValue, cgst, sgst: interState ? 0 : round2(tax - cgst), igst: interState ? tax : 0 };
+  return { taxableValue, tax: round2(total - taxableValue) };
 }
 
 const listInclude = {
@@ -79,7 +80,7 @@ const detailInclude = {
       amountPaid: true,
       paymentStatus: true,
       paymentMethod: true,
-      storefront: { select: { name: true } },
+      storefront: { select: { name: true, theme: true, invoiceTemplate: true } },
       items: true,
       payments: { orderBy: { paidAt: 'asc' } },
     },
@@ -99,7 +100,7 @@ export class InvoicesService {
 
   /** Raises the tax invoice for an order, numbered per company per financial year (INV/26-27/00001). */
   async create(companyId: string, userId: string, input: CreateInvoiceInput) {
-    return this.prisma.$transaction(async (tx) => {
+    const id = await this.prisma.$transaction(async (tx) => {
       const sale = await tx.sale.findFirst({
         where: { id: input.saleId, companyId },
         include: { customer: true, invoice: { select: { number: true } }, company: true },
@@ -111,8 +112,9 @@ export class InvoicesService {
       const c = sale.company;
       const placeOfSupply = input.placeOfSupply?.trim() || c.state || null;
       const interState = !!(c.state && placeOfSupply && c.state.toLowerCase() !== placeOfSupply.toLowerCase());
-      const rate = Number(c.gstRate);
+      const taxConfig = readTaxConfig(c.taxConfig);
       const total = Number(sale.total);
+      const tax = computeTax(total, taxConfig, Number(c.gstRate), interState);
       const fy = financialYear(new Date());
       const seq = await nextCounter(tx, `invoice:${companyId}:${fy}`);
       const cust = sale.customer;
@@ -132,6 +134,8 @@ export class InvoicesService {
             name: c.legalName || c.name,
             brand: c.name,
             gstin: c.gstin,
+            registrationLabel: taxConfig.registrationLabel || (taxConfig.scheme === 'GST' ? 'GSTIN' : 'Tax No'),
+            taxScheme: taxConfig.scheme,
             address: c.address,
             state: c.state,
             phone: c.phone,
@@ -142,10 +146,15 @@ export class InvoicesService {
           },
           billTo,
           placeOfSupply,
-          interState,
-          taxRate: rate,
+          interState: taxConfig.scheme === 'GST' && interState,
+          taxRate: tax.rate,
           total,
-          ...splitGst(total, rate, interState),
+          taxableValue: tax.taxableValue,
+          cgst: tax.cgst,
+          sgst: tax.sgst,
+          igst: tax.igst,
+          taxes: tax.taxes as unknown as Prisma.InputJsonValue,
+          title: tax.title,
           notes: input.notes,
           createdById: userId,
         },
@@ -153,8 +162,9 @@ export class InvoicesService {
       await tx.saleEvent.create({
         data: { saleId: sale.id, status: sale.status, note: `Invoice ${invoice.number} raised`, userId },
       });
-      return withStatus(await tx.invoice.findUniqueOrThrow({ where: { id: invoice.id }, include: detailInclude }));
+      return invoice.id;
     });
+    return this.get({ companyIds: [companyId] }, id);
   }
 
   async list(scope: CompanyScopeValue, q: z.infer<typeof invoiceQuerySchema>) {
@@ -180,10 +190,21 @@ export class InvoicesService {
     return { items: items.map(withStatus), total, page: q.page, pageSize: q.pageSize };
   }
 
+  /** The invoice with the design to print it in: its brand's template, or the default. */
   async get(scope: CompanyScopeValue, id: string) {
     const i = await this.prisma.invoice.findFirst({ where: { id, ...companyWhere(scope) }, include: detailInclude });
     if (!i) throw new NotFoundException();
-    return withStatus(i);
+    await ensureBuiltIns(this.prisma);
+    const { storefront, ...sale } = i.sale;
+    const chosen = storefront?.invoiceTemplate ?? (await this.prisma.invoiceTemplate.findFirst({ where: { isDefault: true } }));
+    const theme = (storefront?.theme ?? {}) as { logoUrl?: string; colors?: { primary?: string } };
+    return {
+      ...withStatus({ ...i, sale: { ...sale, storefront: storefront ? { name: storefront.name } : null } }),
+      brand: storefront ? { name: storefront.name, logoUrl: theme.logoUrl ?? null, color: theme.colors?.primary ?? null } : null,
+      template: chosen
+        ? { id: chosen.id, name: chosen.name, layout: chosen.layout, settings: readTemplateSettings(chosen.settings) }
+        : null,
+    };
   }
 
   async update(companyId: string, id: string, body: z.infer<typeof updateInvoiceSchema>) {
