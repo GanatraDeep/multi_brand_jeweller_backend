@@ -1475,4 +1475,20 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       .expect(201);
     expect(off.body.rows[0].changes).toEqual(['Off Fezy Fashion']);
   });
+
+  it('finds label items by SKU codes and by filters', async () => {
+    const byCode = await http().get('/admin/labels/items').query({ codes: 'rg003, RG004' }).set(auth()).expect(200);
+    expect(byCode.body.items.map((i: { sku: string }) => i.sku)).toEqual(['RG003-01', 'RG003-02', 'RG003-03', 'RG004']);
+    expect(byCode.body.items[0]).toMatchObject({ name: 'Ruby ring classic', variant: '6', category: 'Finger rings' });
+    const range = await http().get('/admin/labels/items').query({ skuFrom: 'RG001', skuTo: 'RG003' }).set(auth()).expect(200);
+    expect(range.body.items.every((i: { sku: string }) => i.sku >= 'RG001' && i.sku < 'RG004')).toBe(true);
+    const counted = await http()
+      .get('/admin/labels/items')
+      .query({ skuFrom: 'RG001', skuTo: 'RG003', countOnly: 'true' })
+      .set(auth())
+      .expect(200);
+    expect(counted.body).toMatchObject({ count: range.body.count, items: [] });
+    const inStock = await http().get('/admin/labels/items').query({ inStock: 'true' }).set(auth()).expect(200);
+    expect(inStock.body.items.every((i: { stock: number }) => i.stock > 0)).toBe(true);
+  });
 });
