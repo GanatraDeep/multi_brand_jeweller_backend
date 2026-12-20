@@ -13,6 +13,7 @@ import { ApprovalsModule } from './approvals/approvals.module';
 import { ImportsModule } from './imports/imports.module';
 import { InvoicesModule } from './invoices/invoices.module';
 import { HrModule } from './hr/hr.module';
+import { MailModule } from './mail/mail.module';
 import { ReportsModule } from './reports/reports.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProductsModule } from './products/products.module';
@@ -45,6 +46,7 @@ import { UsersModule } from './users/users.module';
     ReportsModule,
     InvoicesModule,
     HrModule,
+    MailModule,
   ],
   controllers: [HealthController],
 })

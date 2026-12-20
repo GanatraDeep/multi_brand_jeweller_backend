@@ -112,6 +112,8 @@ model User {
   passwordHash String
   name         String
   phone        String?
+  /// Profile photo shown in the admin panel.
+  avatarUrl    String?
   isSuperAdmin Boolean  @default(false)
   isActive     Boolean  @default(true)
   /// Personal settings such as the sidebar layout (see auth.controller.ts preferencesSchema).
@@ -130,6 +132,7 @@ model User {
   invoicesCreated    Invoice[]
   employee           Employee?
   attendanceMarked   Attendance[]
+  oneTimeCodes       OneTimeCode[]
 }
 
 /// A user's access to one company, with per-user permission keys (see src/common/permissions.ts).
@@ -721,4 +724,77 @@ model InvoiceTemplate {
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
   storefronts Storefront[]
+}
+
+enum MailProvider {
+  GMAIL
+  HOSTINGER
+  OTHER
+}
+
+/// What an email is for; each purpose can go out from its own mailbox.
+enum MailPurpose {
+  PASSWORD_RESET
+  LOGIN_CODE
+  ORDER_UPDATES
+  INVOICES
+}
+
+/// An SMTP mailbox the system sends from. The password is stored encrypted and never returned.
+model MailAccount {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String
+  provider    MailProvider @default(OTHER)
+  host        String
+  port        Int          @default(465)
+  /// true = SSL/TLS from the start (port 465); false = STARTTLS (port 587).
+  secure      Boolean      @default(true)
+  username    String
+  passwordEnc String
+  fromName    String
+  fromEmail   String
+  replyTo     String?
+  isDefault   Boolean      @default(false)
+  isEnabled   Boolean      @default(true)
+  lastTestAt  DateTime?
+  lastTestOk  Boolean?
+  lastError   String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  routes MailRoute[]
+}
+
+/// Which mailbox sends each purpose; a purpose without a row uses the default mailbox.
+model MailRoute {
+  purpose   MailPurpose @id
+  accountId String      @db.Uuid
+  account   MailAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+/// Small app-wide settings kept as JSON, e.g. which order stages email the customer.
+model AppSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+enum OneTimeCodePurpose {
+  PASSWORD_RESET
+  LOGIN
+}
+
+/// A short-lived emailed code for password reset or sign-in. Only a hash is stored.
+model OneTimeCode {
+  id        String             @id @default(uuid()) @db.Uuid
+  userId    String             @db.Uuid
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   OneTimeCodePurpose
+  codeHash  String
+  attempts  Int                @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime           @default(now())
+
+  @@index([userId, purpose, createdAt])
 }

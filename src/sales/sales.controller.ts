@@ -4,6 +4,7 @@ import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser,
 import { type PaymentInput, paymentSchema } from '../common/payments';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
+import { OrderMailer } from '../mail/order-mailer';
 import { ORDER_FLOW, SaleInput, SaleQuery, saleQuerySchema, saleSchema, SalesService } from './sales.service';
 
 const cancelSchema = z.object({ reason: z.string().optional() });
@@ -15,7 +16,10 @@ const statusSchema = z.object({ status: z.enum(ORDER_FLOW), note: z.string().opt
  */
 @Controller('admin/sales')
 export class SalesController {
-  constructor(private readonly sales: SalesService) {}
+  constructor(
+    private readonly sales: SalesService,
+    private readonly orderMailer: OrderMailer,
+  ) {}
 
   @RequirePermission(PERMISSIONS.salesWrite)
   @Post()
@@ -26,24 +30,28 @@ export class SalesController {
   @RequirePermission(PERMISSIONS.salesWrite)
   @Post(':id/cancel')
   @HttpCode(200)
-  cancel(
+  async cancel(
     @CompanyId() companyId: string,
     @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Body(new ZodPipe(cancelSchema)) body: z.infer<typeof cancelSchema>,
   ) {
-    return this.sales.cancel(companyId, user.id, id, body.reason);
+    const sale = await this.sales.cancel(companyId, user.id, id, body.reason);
+    this.orderMailer.notify(id, body.reason);
+    return sale;
   }
 
   @RequirePermission(PERMISSIONS.salesWrite)
   @Patch(':id/status')
-  advance(
+  async advance(
     @CompanyId() companyId: string,
     @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Body(new ZodPipe(statusSchema)) body: z.infer<typeof statusSchema>,
   ) {
-    return this.sales.advance(companyId, user.id, id, body.status, body.note);
+    const sale = await this.sales.advance(companyId, user.id, id, body.status, body.note);
+    this.orderMailer.notify(id, body.note);
+    return sale;
   }
 
   @RequirePermission(PERMISSIONS.salesWrite)

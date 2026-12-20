@@ -17,6 +17,7 @@ import sharp from 'sharp';
 import writeXlsxFile from 'write-excel-file/node';
 import { AppModule } from '../src/app.module';
 import { setupApp } from '../src/app.setup';
+import { MailService } from '../src/mail/mail.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 
 const dbUrl = process.env.TEST_DATABASE_URL;
@@ -33,6 +34,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
   beforeAll(async () => {
     process.env.DATABASE_URL = dbUrl;
     process.env.JWT_SECRET = 'test-secret';
+    process.env.MAIL_TRANSPORT = 'memory';
     process.env.UPLOAD_DIR = mkdtempSync(join(tmpdir(), 'uploads-'));
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = moduleRef.createNestApplication();
@@ -43,7 +45,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -894,5 +896,114 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       .expect(201);
     const plain = await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: sale2.body.id }).expect(201);
     expect(plain.body).toMatchObject({ title: 'Bill of supply', taxes: [], taxRate: '0' });
+  });
+  it('sends email from the mailbox picked for each purpose', async () => {
+    const outbox = MailService.outbox;
+    const codeIn = (i: number) => /\b(\d{6})\b/.exec(outbox[i].text)![1];
+    expect((await http().get('/auth/options').expect(200)).body).toEqual({ passwordReset: false, loginCode: false });
+    await http().post('/auth/forgot-password').send({ email: 'admin@test.local' }).expect(503);
+
+    const main = await http()
+      .post('/admin/mail/accounts')
+      .set(auth())
+      .send({
+        name: 'Support',
+        provider: 'HOSTINGER',
+        username: 'info@fezy.in',
+        password: 'pw-1',
+        fromName: 'Fezy',
+        fromEmail: 'info@fezy.in',
+      })
+      .expect(201);
+    expect(main.body).toMatchObject({ isDefault: true, host: 'smtp.hostinger.com', port: 465, hasPassword: true });
+    expect(main.body.passwordEnc).toBeUndefined();
+    const stored = await app.get(PrismaService).mailAccount.findUniqueOrThrow({ where: { id: main.body.id } });
+    expect(stored.passwordEnc).not.toContain('pw-1');
+    const otp = await http()
+      .post('/admin/mail/accounts')
+      .set(auth())
+      .send({
+        name: 'Security',
+        provider: 'OTHER',
+        host: 'smtp.zoho.in',
+        port: 587,
+        username: 'otp@fezy.in',
+        password: 'pw-2',
+        fromName: 'Fezy security',
+        fromEmail: 'otp@fezy.in',
+      })
+      .expect(201);
+    expect(otp.body).toMatchObject({ isDefault: false, secure: false });
+    await http().delete(`/admin/mail/accounts/${main.body.id}`).set(auth()).expect(400);
+
+    const routes = await http()
+      .put('/admin/mail/routes')
+      .set(auth())
+      .send({ routes: [{ purpose: 'LOGIN_CODE', accountId: otp.body.id }], orderUpdates: { enabled: true, stages: ['PROCESSING'] } })
+      .expect(200);
+    expect(routes.body.routes).toContainEqual({ purpose: 'LOGIN_CODE', accountId: otp.body.id });
+    expect(
+      (await http().post(`/admin/mail/accounts/${otp.body.id}/test`).set(auth()).send({ to: 'me@test.local' }).expect(200)).body,
+    ).toEqual({ ok: true });
+
+    // Password reset goes out from the default mailbox; the code works once.
+    await http().post('/auth/forgot-password').send({ email: 'nobody@test.local' }).expect(200);
+    await http().post('/auth/forgot-password').send({ email: 'admin@test.local' }).expect(200);
+    const reset = outbox.length - 1;
+    expect(outbox[reset]).toMatchObject({ purpose: 'PASSWORD_RESET', from: 'info@fezy.in', to: 'admin@test.local' });
+    await http().post('/auth/forgot-password').send({ email: 'admin@test.local' }).expect(429);
+    await http().post('/auth/reset-password').send({ email: 'admin@test.local', code: '000000', password: 'brand-new-pass' }).expect(400);
+    await http()
+      .post('/auth/reset-password')
+      .send({ email: 'admin@test.local', code: codeIn(reset), password: 'brand-new-pass' })
+      .expect(200);
+    await http()
+      .post('/auth/reset-password')
+      .send({ email: 'admin@test.local', code: codeIn(reset), password: 'again-new-pass' })
+      .expect(400);
+    await http().post('/auth/login').send({ email: 'admin@test.local', password: 'brand-new-pass' }).expect(200);
+
+    // Sign-in codes go out from the mailbox picked for them.
+    await http().post('/auth/login-code').send({ email: 'admin@test.local' }).expect(200);
+    const login = outbox.length - 1;
+    expect(outbox[login]).toMatchObject({ purpose: 'LOGIN_CODE', from: 'otp@fezy.in' });
+    const viaCode = await http()
+      .post('/auth/login-code/verify')
+      .send({ email: 'admin@test.local', code: codeIn(login) })
+      .expect(200);
+    expect(viaCode.body.accessToken).toBeTruthy();
+
+    // Profile and password
+    const me = await http()
+      .patch('/auth/me')
+      .set(auth())
+      .send({ name: 'Deep', phone: '9825000000', avatarUrl: '/uploads/me.webp' })
+      .expect(200);
+    expect(me.body).toMatchObject({ name: 'Deep', avatarUrl: '/uploads/me.webp' });
+    expect((await http().get('/auth/me').set(auth()).expect(200)).body).toMatchObject({ name: 'Deep', phone: '9825000000' });
+    await http().patch('/auth/me').set(auth()).send({ email: 'deep@test.local' }).expect(400);
+    await http().put('/auth/me/password').set(auth()).send({ currentPassword: 'wrong', newPassword: 'secret123' }).expect(400);
+    await http().put('/auth/me/password').set(auth()).send({ currentPassword: 'brand-new-pass', newPassword: 'secret123' }).expect(204);
+
+    // Invoices and order updates
+    const sale = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set({ 'X-Company-Id': companyId })
+      .send({ storefrontId, customer: { name: 'Mira', email: 'mira@test.local' }, items: [{ sku: 'RG001', quantity: 1 }] })
+      .expect(201);
+    await http()
+      .patch(`/admin/sales/${sale.body.id}/status`)
+      .set(auth())
+      .set({ 'X-Company-Id': companyId })
+      .send({ status: 'PROCESSING' })
+      .expect(200);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(outbox.at(-1)).toMatchObject({ purpose: 'ORDER_UPDATES', to: 'mira@test.local', from: 'info@fezy.in' });
+    const inv = await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: sale.body.id }).expect(201);
+    const sent = await http().post(`/admin/invoices/${inv.body.id}/email`).set(auth()).send({ companyId }).expect(200);
+    expect(sent.body).toEqual({ sent: true, to: 'mira@test.local' });
+    expect(outbox.at(-1)).toMatchObject({ purpose: 'INVOICES', to: 'mira@test.local' });
+    expect(outbox.at(-1)!.attachments?.[0].filename).toMatch(/\.xlsx$/);
   });
 });

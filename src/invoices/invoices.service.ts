@@ -207,6 +207,12 @@ export class InvoicesService {
     };
   }
 
+  /** Notes on the order's timeline that the invoice was emailed. */
+  async logEmail(saleId: string, userId: string, note: string) {
+    const sale = await this.prisma.sale.findUniqueOrThrow({ where: { id: saleId }, select: { status: true } });
+    await this.prisma.saleEvent.create({ data: { saleId, status: sale.status, userId, note } });
+  }
+
   async update(companyId: string, id: string, body: z.infer<typeof updateInvoiceSchema>) {
     const found = await this.prisma.invoice.findFirst({ where: { id, companyId } });
     if (!found) throw new NotFoundException();
