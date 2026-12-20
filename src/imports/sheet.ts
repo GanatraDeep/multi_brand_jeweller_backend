@@ -111,3 +111,14 @@ export const list = (v: CellValue | undefined) =>
     .split(/[,;|\n]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+
+/** Yes/No cell: yes, y, true, 1 or no, n, false, 0. Empty gives the fallback. */
+export function yesNo(v: CellValue | undefined, label: string, errors: string[], fallback: boolean) {
+  if (typeof v === 'boolean') return v;
+  const s = text(v)?.toLowerCase();
+  if (s === undefined) return fallback;
+  if (['yes', 'y', 'true', '1'].includes(s)) return true;
+  if (['no', 'n', 'false', '0'].includes(s)) return false;
+  errors.push(`${label} must be Yes or No`);
+  return fallback;
+}

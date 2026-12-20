@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, OnModuleInit, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { ApprovalsService } from '../approvals/approvals.service';
 import { z } from 'zod';
 import {
   AllowCentral,
@@ -22,8 +23,19 @@ const listSchema = paginationSchema.extend({ search: z.string().optional() });
  * Writes: `X-Company-Id` / `companyId` to bill a company, or neither for a central purchase.
  */
 @Controller('admin/purchases')
-export class PurchasesController {
-  constructor(private readonly purchases: PurchasesService) {}
+export class PurchasesController implements OnModuleInit {
+  constructor(
+    private readonly purchases: PurchasesService,
+    private readonly approvals: ApprovalsService,
+  ) {}
+
+  onModuleInit() {
+    // The bill is recorded under the person who asked; the approver only releases it.
+    this.approvals.register('purchase.create', (p) => {
+      const { companyId, userId, input } = p as { companyId: string | null; userId: string; input: PurchaseInput };
+      return this.purchases.create(companyId ?? undefined, userId, input);
+    });
+  }
 
   @RequirePermission(PERMISSIONS.purchasesWrite)
   @AllowCentral()
@@ -33,7 +45,17 @@ export class PurchasesController {
     @CurrentUser() user: AuthUser,
     @Body(new ZodPipe(purchaseSchema)) body: PurchaseInput,
   ) {
-    return this.purchases.create(companyId, user.id, body);
+    const pieces = body.items.reduce((s, i) => s + i.quantity, 0);
+    const total = body.items.reduce((s, i) => s + i.quantity * i.unitCost, 0);
+    return this.approvals.gate(
+      user,
+      'purchase.create',
+      {
+        summary: `Purchase${body.supplierName ? ` from ${body.supplierName}` : ''}: ${pieces} pcs, ₹${total.toFixed(2)}`,
+        payload: { companyId: companyId ?? null, userId: user.id, input: body },
+      },
+      () => this.purchases.create(companyId, user.id, body),
+    );
   }
 
   @RequirePermission(PERMISSIONS.purchasesWrite)

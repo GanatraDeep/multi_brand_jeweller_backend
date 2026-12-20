@@ -13,7 +13,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 import { z } from 'zod';
-import { AllowCentral, RequirePermission } from '../common/decorators';
+import { AllowCentral, type AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
 import { baseUrl } from '../media/media.controller';
@@ -55,9 +55,52 @@ export class ImportsController {
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post('products')
   @UseInterceptors(fileInterceptor)
-  importProducts(@UploadedFile() file: Upload, @Query(new ZodPipe(importQuery)) q: z.infer<typeof importQuery>, @Req() req: Request) {
+  importProducts(
+    @UploadedFile() file: Upload,
+    @Query(new ZodPipe(importQuery)) q: z.infer<typeof importQuery>,
+    @Req() req: Request,
+    @CurrentUser() user: AuthUser,
+  ) {
     const f = need(file);
-    return this.imports.importProducts(f.buffer, f.originalname, { downloadImages: q.downloadImages === 'true', baseUrl: baseUrl(req) });
+    return this.imports.importProducts(f.buffer, f.originalname, {
+      downloadImages: q.downloadImages === 'true',
+      baseUrl: baseUrl(req),
+      user,
+    });
+  }
+
+  @RequirePermission(PERMISSIONS.productsRead)
+  @Get('categories/template')
+  @Header('Content-Type', XLSX)
+  @Header('Content-Disposition', 'attachment; filename="ratnakosh-categories-template.xlsx"')
+  async categoryTemplate() {
+    return new StreamableFile(await this.imports.categoryTemplate());
+  }
+
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Post('categories/preview')
+  @UseInterceptors(fileInterceptor)
+  async previewCategories(@UploadedFile() file: Upload) {
+    const f = need(file);
+    const p = await this.imports.previewCategories(f.buffer, f.originalname);
+    return { ...p, rows: p.rows.map(({ write: _w, ...r }) => r) };
+  }
+
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Post('categories')
+  @UseInterceptors(fileInterceptor)
+  importCategories(
+    @UploadedFile() file: Upload,
+    @Query(new ZodPipe(importQuery)) q: z.infer<typeof importQuery>,
+    @Req() req: Request,
+    @CurrentUser() user: AuthUser,
+  ) {
+    const f = need(file);
+    return this.imports.importCategories(f.buffer, f.originalname, {
+      downloadImages: q.downloadImages === 'true',
+      baseUrl: baseUrl(req),
+      user,
+    });
   }
 
   @RequirePermission(PERMISSIONS.purchasesRead)

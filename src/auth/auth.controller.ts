@@ -18,7 +18,16 @@ const sidebarRowSchema = z.discriminatedUnion('t', [
   z.object({ t: z.literal('s'), id, title }),
   z.object({ t: z.literal('l'), key: id, label: title.optional(), sub: z.boolean().optional() }),
 ]);
+/** How a person likes a list page: layout, image size, visible columns, page size. */
+const viewSchema = z.object({
+  layout: z.enum(['grid', 'list']).optional(),
+  imageSize: z.enum(['none', 'sm', 'md', 'lg']).optional(),
+  columns: z.array(id).max(30).optional(),
+  pageSize: z.number().int().min(5).max(200).optional(),
+});
+
 export const preferencesSchema = z.object({
+  views: z.record(id, viewSchema).nullable().optional(),
   sidebar: z
     .object({ rows: z.array(sidebarRowSchema).max(200), hidden: z.array(id).max(100).default([]) })
     .nullable()

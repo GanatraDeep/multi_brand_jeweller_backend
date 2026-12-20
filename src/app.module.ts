@@ -9,6 +9,7 @@ import { InventoryModule } from './inventory/inventory.module';
 import { LabelsModule } from './labels/labels.module';
 import { MediaModule } from './media/media.module';
 import { CustomersModule } from './customers/customers.module';
+import { ApprovalsModule } from './approvals/approvals.module';
 import { ImportsModule } from './imports/imports.module';
 import { ReportsModule } from './reports/reports.module';
 import { PrismaModule } from './prisma/prisma.module';
@@ -37,6 +38,7 @@ import { UsersModule } from './users/users.module';
     LabelsModule,
     MediaModule,
     CustomersModule,
+    ApprovalsModule,
     ImportsModule,
     ReportsModule,
   ],

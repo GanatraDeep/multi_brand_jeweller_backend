@@ -141,7 +141,9 @@ function present(r: ListingRow, sf: { priceDisplay: 'ACTUAL_AND_DISCOUNTED' | 'D
     ...presentPrice(Number(r.price), Number(r.discountPercent), sf.priceDisplay),
     moq: r.moq ?? sf.defaultMoq,
     images: pickImages(p.images, r.imageIds, r.randomizeImages).map((i) => ({ url: i.url, alt: i.alt ?? p.name })),
-    variants: p.variants.map((v) => ({ sku: v.sku, attributes: v.attributes, inStock: v.stockQuantity > 0 })),
-    inStock: p.variants.some((v) => v.stockQuantity > 0),
+    variants: p.variants.map((v) => ({ sku: v.sku, attributes: v.attributes, inStock: !p.trackStock || v.stockQuantity > 0 })),
+    /** Choices offered when stock is kept for the product as a whole, e.g. {"Size": ["6", "7"]}. */
+    options: p.options as Record<string, string[]>,
+    inStock: !p.trackStock || p.variants.some((v) => v.stockQuantity > 0),
   };
 }

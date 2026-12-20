@@ -1,10 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import writeXlsxFile, { type Row } from 'write-excel-file/node';
+import { ApprovalsService } from '../approvals/approvals.service';
+import { type CategoryWrite, writeCategories } from '../catalog/category-writes';
+import type { AuthUser } from '../common/decorators';
 import { MediaService } from '../media/media.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { ProductInput } from '../products/products.schemas';
 import { ProductsService } from '../products/products.service';
-import { headerKey, list, num, readTable, text } from './sheet';
+import { headerKey, list, num, readTable, text, yesNo } from './sheet';
 
 const STATUSES = ['ACTIVE', 'DRAFT', 'ARCHIVED'] as const;
 const URL_RE = /^https?:\/\/\S+$/i;
@@ -42,6 +45,7 @@ export class ImportsService {
     private readonly prisma: PrismaService,
     private readonly products: ProductsService,
     private readonly media: MediaService,
+    private readonly approvals: ApprovalsService,
   ) {}
 
   private async storefronts() {
@@ -54,7 +58,17 @@ export class ImportsService {
       this.prisma.category.findMany({ select: { name: true, skuPrefix: true }, orderBy: { name: 'asc' } }),
       this.storefronts(),
     ]);
-    const head = ['Name *', 'Category *', 'Description', 'Status', 'Cost price', 'Variant name', 'Variant values', 'Image links'];
+    const head = [
+      'Name *',
+      'Category *',
+      'Description',
+      'Status',
+      'Cost price',
+      'Track stock',
+      'Variant name',
+      'Variant values',
+      'Image links',
+    ];
     const sfHead = storefronts.flatMap((s) => [`${s.name} price`, `${s.name} discount %`, `${s.name} MOQ`]);
     const example: Row = [
       'Kundan choker set',
@@ -62,6 +76,7 @@ export class ImportsService {
       'Gold plated kundan choker with matching earrings',
       'ACTIVE',
       450,
+      'Yes',
       'Size',
       'Free size',
       'https://example.com/photos/choker-front.jpg, https://example.com/photos/choker-side.jpg',
@@ -76,6 +91,7 @@ export class ImportsService {
       ],
       ['Status', 'ACTIVE (default), DRAFT or ARCHIVED.'],
       ['Cost price', 'Your buying cost per piece, in rupees.'],
+      ['Track stock', 'Yes (default) or No. No is for made-to-order items: orders never check or reduce stock.'],
       ['Variant name / values', 'Optional. For example Size and "6, 7, 8" makes three variants: RG012-01, RG012-02 and RG012-03.'],
       ['Image links', 'Public image links separated by commas. The server downloads each one and stores it as compressed WebP.'],
       ['<Storefront> price', 'Selling price on that storefront. Leave it empty to keep the product off that storefront.'],
@@ -134,6 +150,7 @@ export class ImportsService {
       const status = STATUSES.find((s) => s === statusText);
       if (!status) errors.push(`Status must be ACTIVE, DRAFT or ARCHIVED`);
       const costPrice = num(cells.costprice ?? cells.cost, 'Cost price', errors, { min: 0 }) ?? 0;
+      const trackStock = yesNo(cells.trackstock, 'Track stock', errors, true);
       const variantName = text(cells.variantname);
       const variantValues = list(cells.variantvalues);
       if (variantValues.length && !variantName) errors.push('Add a Variant name (for example Size) for the variant values');
@@ -188,6 +205,7 @@ export class ImportsService {
                 categoryId: category.id,
                 status,
                 costPrice,
+                trackStock,
                 images: images.map((url) => ({ url, alt: name })),
                 variants,
                 listings,
@@ -206,12 +224,14 @@ export class ImportsService {
   }
 
   /** Creates every valid row; invalid rows are skipped and reported. Image links are stored as WebP when asked. */
-  async importProducts(buffer: Buffer, filename: string | undefined, opts: { downloadImages: boolean; baseUrl: string }) {
+  async importProducts(buffer: Buffer, filename: string | undefined, opts: { downloadImages: boolean; baseUrl: string; user: AuthUser }) {
     const preview = await this.previewProducts(buffer, filename);
     if (preview.columnsMissing.length) return { created: [], failed: [], skipped: preview.total, columnsMissing: preview.columnsMissing };
     const created: { row: number; id: string; sku: string; name: string; warnings: string[] }[] = [];
     const failed: { row: number; name?: string; error: string }[] = [];
     let skipped = 0;
+    const held = await this.approvals.needsApproval(opts.user, 'product.create');
+    const toHold: ProductInput[] = [];
     for (const r of preview.inputs) {
       if (!r.input) {
         skipped++;
@@ -231,6 +251,10 @@ export class ImportsService {
           }),
         );
       }
+      if (held) {
+        toHold.push(input);
+        continue;
+      }
       try {
         const p = await this.products.create(input);
         created.push({ row: r.row, id: p.id, sku: p.sku, name: p.name, warnings });
@@ -238,7 +262,159 @@ export class ImportsService {
         failed.push({ row: r.row, name: input.name, error: (e as Error).message });
       }
     }
+    if (held && toHold.length) {
+      await this.approvals.gate(
+        opts.user,
+        'product.create',
+        { summary: `Import ${toHold.length} products from ${filename ?? 'a sheet'}`, payload: { bulk: toHold } },
+        async () => undefined,
+      );
+    }
     return { created, failed, skipped, columnsMissing: [] as string[] };
+  }
+
+  async categoryTemplate() {
+    const head = ['Name *', 'SKU prefix *', 'Slug', 'SKU digits', 'Stock by variation', 'Variations', 'Image link'];
+    return writeXlsxFile([
+      {
+        sheet: 'Categories',
+        data: [
+          head.map(bold),
+          ['Rings', 'RG', 'rings', 3, 'Yes', 'Size: 6, 7, 8, 9 | Color: Gold, Silver, Rose gold', 'https://example.com/photos/rings.jpg'],
+          ['Necklace sets', 'NS', null, 3, 'No', 'Finish: Antique, Matte', null],
+        ],
+        columns: head.map((h) => ({ width: h === 'Variations' ? 50 : Math.max(14, h.length + 4) })),
+        stickyRowsCount: 1,
+      },
+      {
+        sheet: 'Help',
+        data: [
+          [bold('Column'), bold('What to enter')],
+          ['Name *', 'Category name, e.g. Rings.'],
+          ['SKU prefix *', '1 to 6 letters. Products get SKUs like RG001, RG002. A prefix that already exists updates that category.'],
+          ['Slug', 'Web address part, e.g. rings. Made from the name when empty.'],
+          ['SKU digits', 'How many digits after the prefix (default 3, so RG001).'],
+          [
+            'Stock by variation',
+            'Yes: each size/color combination gets its own SKU and stock. No: one SKU and stock for the product; variations are just options.',
+          ],
+          [
+            'Variations',
+            'Name: values, separated by |. For example "Size: 6, 7, 8 | Color: Gold, Silver". Leave values empty for free text, e.g. "Engraving:".',
+          ],
+          ['Image link', 'Public image link; stored as compressed WebP.'],
+        ],
+        columns: [{ width: 22 }, { width: 110 }],
+      },
+    ]).toBuffer();
+  }
+
+  /** Checks category rows; a SKU prefix that already exists means "update that category". */
+  async previewCategories(buffer: Buffer, filename?: string) {
+    const [{ headers, rows }, existing] = await Promise.all([
+      readTable(buffer, filename),
+      this.prisma.category.findMany({ select: { id: true, name: true, slug: true, skuPrefix: true } }),
+    ]);
+    const keys = new Set(headers.map(headerKey));
+    const columnsMissing = [
+      ['name', 'Name'],
+      ['skuprefix', 'SKU prefix'],
+    ]
+      .filter(([k]) => !keys.has(k))
+      .map(([, l]) => l);
+    const byPrefix = new Map(existing.map((c) => [c.skuPrefix, c]));
+    const slugOwner = new Map(existing.map((c) => [c.slug, c.id]));
+    const seenPrefix = new Set<string>();
+    const seenSlug = new Set<string>();
+    const out = rows.map(({ row, cells }) => {
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      const name = text(cells.name);
+      const prefix = text(cells.skuprefix)?.toUpperCase();
+      if (!name) errors.push('Name is missing');
+      if (!prefix) errors.push('SKU prefix is missing');
+      else if (!/^[A-Z]{1,6}$/.test(prefix)) errors.push('SKU prefix must be 1 to 6 letters');
+      else if (seenPrefix.has(prefix)) errors.push(`SKU prefix ${prefix} is used twice in this file`);
+      if (prefix) seenPrefix.add(prefix);
+      const slug = (text(cells.slug) ?? name ?? '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
+      const match = prefix ? byPrefix.get(prefix) : undefined;
+      if (slug && slugOwner.has(slug) && slugOwner.get(slug) !== match?.id) errors.push(`Slug "${slug}" belongs to another category`);
+      if (slug && seenSlug.has(slug)) errors.push(`Slug "${slug}" is used twice in this file`);
+      if (slug) seenSlug.add(slug);
+      const skuPadding = num(cells.skudigits, 'SKU digits', errors, { min: 1, max: 8, int: true });
+      const stockByVariant = yesNo(cells.stockbyvariation, 'Stock by variation', errors, true);
+      const attributes = (text(cells.variations) ?? '')
+        .split(/[|\n]+/)
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part, i) => {
+          const [attr, values = ''] = part.split(/:(.*)/s);
+          return { name: attr.trim(), values: list(values), sortOrder: i };
+        });
+      if (attributes.some((a) => !a.name)) errors.push('Each variation needs a name before the colon, e.g. "Size: 6, 7"');
+      const image = text(cells.imagelink ?? cells.image ?? cells.imageurl);
+      if (image && !URL_RE.test(image)) errors.push(`Not a web link: ${image}`);
+      if (match) warnings.push(`Updates the existing ${match.name} category`);
+      return {
+        row,
+        name,
+        skuPrefix: prefix,
+        slug,
+        stockByVariant,
+        attributes,
+        image,
+        action: (match ? 'update' : 'create') as 'update' | 'create',
+        errors,
+        warnings,
+        write:
+          errors.length || !name || !prefix
+            ? undefined
+            : {
+                id: match?.id,
+                data: {
+                  name,
+                  skuPrefix: prefix,
+                  slug,
+                  stockByVariant,
+                  ...(skuPadding ? { skuPadding } : {}),
+                  ...(attributes.length ? { attributes } : {}),
+                },
+              },
+      };
+    });
+    return { columnsMissing, total: out.length, valid: out.filter((r) => !r.errors.length).length, rows: out };
+  }
+
+  async importCategories(buffer: Buffer, filename: string | undefined, opts: { downloadImages: boolean; baseUrl: string; user: AuthUser }) {
+    const preview = await this.previewCategories(buffer, filename);
+    if (preview.columnsMissing.length) return { saved: [], skipped: preview.total, warnings: [] as string[] };
+    const writes: CategoryWrite[] = [];
+    const warnings: string[] = [];
+    for (const r of preview.rows) {
+      if (!r.write) continue;
+      const data: CategoryWrite['data'] = { ...r.write.data };
+      if (r.image) {
+        try {
+          data.imageUrl = opts.downloadImages ? (await this.media.importUrl(r.image, opts.baseUrl)).url : r.image;
+        } catch (e) {
+          data.imageUrl = r.image;
+          warnings.push(`Row ${r.row}: kept the original image link (${(e as Error).message})`);
+        }
+      }
+      writes.push({ id: r.write.id, data });
+    }
+    const skipped = preview.total - writes.length;
+    await this.approvals.gate(
+      opts.user,
+      'category.create',
+      { summary: `Import ${writes.length} categories from ${filename ?? 'a sheet'}`, payload: { bulk: writes } },
+      async () => undefined,
+    );
+    const saved = await writeCategories(this.prisma, writes);
+    return { saved, skipped, warnings };
   }
 
   async purchaseTemplate() {

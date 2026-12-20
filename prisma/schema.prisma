@@ -104,10 +104,12 @@ model User {
 
   memberships        Membership[]
   stockMovements     StockMovement[]
-  purchasesCreated   Purchase[]      @relation("PurchaseCreatedBy")
-  salesCreated       Sale[]          @relation("SaleCreatedBy")
-  salesAsSalesPerson Sale[]          @relation("SaleSalesPerson")
+  purchasesCreated   Purchase[]        @relation("PurchaseCreatedBy")
+  salesCreated       Sale[]            @relation("SaleCreatedBy")
+  salesAsSalesPerson Sale[]            @relation("SaleSalesPerson")
   saleEvents         SaleEvent[]
+  approvalsRequested ApprovalRequest[] @relation("ApprovalRequestedBy")
+  approvalsDecided   ApprovalRequest[] @relation("ApprovalDecidedBy")
 }
 
 /// A user's access to one company, with per-user permission keys (see src/common/permissions.ts).
@@ -143,18 +145,21 @@ model Role {
 // ───────────────────────── Catalogue ─────────────────────────
 
 model Category {
-  id            String   @id @default(uuid()) @db.Uuid
-  name          String
-  slug          String   @unique
+  id             String   @id @default(uuid()) @db.Uuid
+  name           String
+  slug           String   @unique
   /// e.g. "RG" → RG001, RG002…
-  skuPrefix     String   @unique
-  skuPadding    Int      @default(3)
-  nextSkuNumber Int      @default(1)
+  skuPrefix      String   @unique
+  skuPadding     Int      @default(3)
+  nextSkuNumber  Int      @default(1)
   /// Cover image for the category (shown on storefronts and in the admin).
-  imageUrl      String?
-  isActive      Boolean  @default(true)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  imageUrl       String?
+  isActive       Boolean  @default(true)
+  /// Default for new products: one SKU and stock count per variation (true), or one SKU for the product with
+  /// the variations offered as options (false).
+  stockByVariant Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   attributes CategoryAttribute[]
   products   Product[]
@@ -189,6 +194,10 @@ model Product {
   status      ProductStatus @default(ACTIVE)
   /// Default purchase cost per piece.
   costPrice   Decimal       @default(0) @db.Decimal(12, 2)
+  /// Off for made-to-order or unlimited items: sales never check or reduce stock.
+  trackStock  Boolean       @default(true)
+  /// Variation choices when stock is not kept per variation, e.g. {"Size": ["6", "7"], "Color": ["Gold"]}.
+  options     Json          @default("{}")
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
 
@@ -356,21 +365,21 @@ enum PaymentMethod {
 }
 
 model Purchase {
-  id            String        @id @default(uuid()) @db.Uuid
+  id            String         @id @default(uuid()) @db.Uuid
   /// Null for a central purchase: stock is shared, so a bill only needs a company when it belongs in that company's books.
-  companyId     String?       @db.Uuid
+  companyId     String?        @db.Uuid
   number        String
-  supplierId    String?       @db.Uuid
-  purchaseDate  DateTime      @default(now())
-  subtotal      Decimal       @db.Decimal(12, 2)
-  total         Decimal       @db.Decimal(12, 2)
-  amountPaid    Decimal       @default(0) @db.Decimal(12, 2)
-  paymentStatus PaymentStatus @default(PENDING)
+  supplierId    String?        @db.Uuid
+  purchaseDate  DateTime       @default(now())
+  subtotal      Decimal        @db.Decimal(12, 2)
+  total         Decimal        @db.Decimal(12, 2)
+  amountPaid    Decimal        @default(0) @db.Decimal(12, 2)
+  paymentStatus PaymentStatus  @default(PENDING)
   paymentMethod PaymentMethod?
   notes         String?
-  createdById   String        @db.Uuid
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
+  createdById   String         @db.Uuid
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 
   company   Company?       @relation(fields: [companyId], references: [id], onDelete: Restrict)
   supplier  Supplier?      @relation(fields: [supplierId], references: [id])
@@ -417,25 +426,25 @@ enum SaleStatus {
 
 /// A sales order from any source. Stock leaves inventory when the sale is created.
 model Sale {
-  id            String        @id @default(uuid()) @db.Uuid
-  companyId     String        @db.Uuid
-  storefrontId  String?       @db.Uuid
+  id            String         @id @default(uuid()) @db.Uuid
+  companyId     String         @db.Uuid
+  storefrontId  String?        @db.Uuid
   number        String
   source        SaleSource
-  status        SaleStatus    @default(CREATED)
-  customerId    String?       @db.Uuid
-  saleDate      DateTime      @default(now())
-  subtotal      Decimal       @db.Decimal(12, 2)
-  discountTotal Decimal       @default(0) @db.Decimal(12, 2)
-  total         Decimal       @db.Decimal(12, 2)
-  amountPaid    Decimal       @default(0) @db.Decimal(12, 2)
-  paymentStatus PaymentStatus @default(PENDING)
+  status        SaleStatus     @default(CREATED)
+  customerId    String?        @db.Uuid
+  saleDate      DateTime       @default(now())
+  subtotal      Decimal        @db.Decimal(12, 2)
+  discountTotal Decimal        @default(0) @db.Decimal(12, 2)
+  total         Decimal        @db.Decimal(12, 2)
+  amountPaid    Decimal        @default(0) @db.Decimal(12, 2)
+  paymentStatus PaymentStatus  @default(PENDING)
   paymentMethod PaymentMethod?
   notes         String?
-  salesPersonId String?       @db.Uuid
-  createdById   String        @db.Uuid
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
+  salesPersonId String?        @db.Uuid
+  createdById   String         @db.Uuid
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 
   company     Company     @relation(fields: [companyId], references: [id])
   storefront  Storefront? @relation(fields: [storefrontId], references: [id])
@@ -520,4 +529,54 @@ model LabelTemplate {
   isDefault Boolean  @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// ───────────────────────── Approvals ─────────────────────────
+
+enum ApprovalAudience {
+  ALL_STAFF
+  ROLES
+  USERS
+}
+
+/// "This action needs the owner's approval when done by …". One rule per action.
+model ApprovalRule {
+  id        String           @id @default(uuid()) @db.Uuid
+  action    String           @unique
+  appliesTo ApprovalAudience @default(ALL_STAFF)
+  roleIds   String[]
+  userIds   String[]
+  isActive  Boolean          @default(true)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+  FAILED
+}
+
+/// A held change: applied exactly as requested once a super admin approves it.
+model ApprovalRequest {
+  id            String         @id @default(uuid()) @db.Uuid
+  action        String
+  targetId      String?
+  summary       String
+  payload       Json
+  status        ApprovalStatus @default(PENDING)
+  requestedById String         @db.Uuid
+  decidedById   String?        @db.Uuid
+  decidedAt     DateTime?
+  decisionNote  String?
+  error         String?
+  createdAt     DateTime       @default(now())
+
+  requestedBy User  @relation("ApprovalRequestedBy", fields: [requestedById], references: [id])
+  decidedBy   User? @relation("ApprovalDecidedBy", fields: [decidedById], references: [id])
+
+  @@index([status, createdAt])
+  @@index([requestedById])
 }

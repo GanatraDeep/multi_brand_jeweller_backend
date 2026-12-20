@@ -22,10 +22,22 @@ export const productSchema = z.object({
   images: z.array(z.object({ url: z.url(), alt: z.string().optional() })).default([]),
   /** Variant attribute sets, e.g. [{Size:"6"},{Size:"7"}]. Omit for a single-variant product. */
   variants: z.array(z.record(z.string(), z.string())).default([]),
+  /** One SKU and stock count per variant (default: the category's setting), or one SKU with the variants as options. */
+  stockByVariant: z.boolean().optional(),
+  /** Off for made-to-order items: sales never check or reduce stock. */
+  trackStock: z.boolean().default(true),
   listings: z.array(listingSchema).default([]),
 });
 
-export const updateProductSchema = productSchema.pick({ name: true, description: true, status: true, costPrice: true }).partial();
+export const updateProductSchema = productSchema
+  .pick({ name: true, description: true, status: true, costPrice: true, trackStock: true })
+  .partial();
+
+export const bulkProductsSchema = z.object({
+  ids: z.array(z.uuid()).min(1).max(500),
+  action: z.enum(['delete', 'archive', 'activate', 'draft', 'trackStock', 'untrackStock']),
+});
+export type BulkProductsInput = z.infer<typeof bulkProductsSchema>;
 
 export const productQuerySchema = z.object({
   search: z.string().optional(),

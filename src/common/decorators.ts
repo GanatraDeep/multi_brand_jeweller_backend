@@ -21,7 +21,7 @@ export interface AuthUser {
   email: string;
   name: string;
   isSuperAdmin: boolean;
-  memberships: { companyId: string; isCompanyAdmin: boolean; permissions: string[] }[];
+  memberships: { companyId: string; isCompanyAdmin: boolean; roleId?: string | null; permissions: string[] }[];
 }
 
 export const CurrentUser = createParamDecorator((_: unknown, ctx: ExecutionContext): AuthUser => {

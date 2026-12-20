@@ -3,7 +3,7 @@ import { paginate } from '../common/pagination';
 import { formatSku, variantSku } from '../catalog/sku';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import type { ListingInput, ProductInput } from './products.schemas';
+import type { BulkProductsInput, ListingInput, ProductInput } from './products.schemas';
 
 const productInclude = {
   category: { select: { id: true, name: true, skuPrefix: true } },
@@ -48,8 +48,20 @@ export class ProductsService {
         });
         const sku = formatSku(category.skuPrefix, category.nextSkuNumber - 1, category.skuPadding);
 
+        // Per-variant stock gives each combination its own SKU; otherwise one SKU, with the choices kept as options.
+        const byVariant = input.stockByVariant ?? category.stockByVariant;
+        const options: Record<string, string[]> = {};
+        if (!byVariant) {
+          for (const v of input.variants) {
+            for (const [k, val] of Object.entries(v)) {
+              const values = options[k] ?? [];
+              if (!values.includes(val)) values.push(val);
+              options[k] = values;
+            }
+          }
+        }
         const variants =
-          input.variants.length === 0
+          input.variants.length === 0 || !byVariant
             ? [{ sku, attributes: {} }]
             : input.variants.map((attributes, i) => ({ sku: variantSku(sku, i + 1), attributes }));
 
@@ -61,6 +73,8 @@ export class ProductsService {
             categoryId: input.categoryId,
             status: input.status,
             costPrice: input.costPrice,
+            trackStock: input.trackStock,
+            options,
             variants: { create: variants },
             images: { create: input.images.map((img, i) => ({ ...img, sortOrder: i })) },
           },
@@ -79,6 +93,40 @@ export class ProductsService {
     await this.get(id);
     await this.prisma.product.update({ where: { id }, data });
     return this.get(id);
+  }
+
+  /**
+   * Bulk actions on many products. "delete" removes products with no orders, purchases or stock history;
+   * those with history are archived instead so past bills stay intact.
+   */
+  async bulk(input: BulkProductsInput) {
+    const statusFor = { archive: 'ARCHIVED', activate: 'ACTIVE', draft: 'DRAFT' } as const;
+    if (input.action === 'trackStock' || input.action === 'untrackStock') {
+      const r = await this.prisma.product.updateMany({
+        where: { id: { in: input.ids } },
+        data: { trackStock: input.action === 'trackStock' },
+      });
+      return { updated: r.count, deleted: 0, archived: 0 };
+    }
+    if (input.action !== 'delete') {
+      const r = await this.prisma.product.updateMany({ where: { id: { in: input.ids } }, data: { status: statusFor[input.action] } });
+      return { updated: r.count, deleted: 0, archived: 0 };
+    }
+    const withHistory = await this.prisma.product.findMany({
+      where: {
+        id: { in: input.ids },
+        variants: { some: { OR: [{ saleItems: { some: {} } }, { purchaseItems: { some: {} } }, { stockMovements: { some: {} } }] } },
+      },
+      select: { id: true },
+    });
+    const keep = new Set(withHistory.map((p) => p.id));
+    const removable = input.ids.filter((id) => !keep.has(id));
+    await this.prisma.$transaction([
+      this.prisma.storefrontProduct.deleteMany({ where: { productId: { in: removable } } }),
+      this.prisma.product.deleteMany({ where: { id: { in: removable } } }),
+      this.prisma.product.updateMany({ where: { id: { in: [...keep] } }, data: { status: 'ARCHIVED' } }),
+    ]);
+    return { updated: 0, deleted: removable.length, archived: keep.size };
   }
 
   /**

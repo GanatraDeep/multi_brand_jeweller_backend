@@ -29,7 +29,14 @@ export class InventoryService {
     return new Map(variants.map((v) => [v.sku, v]));
   }
 
+  /** Products with stock tracking off never gain or lose stock. */
+  private async tracked(tx: Prisma.TransactionClient, variantId: string) {
+    const v = await tx.productVariant.findUnique({ where: { id: variantId }, select: { product: { select: { trackStock: true } } } });
+    return v?.product.trackStock ?? true;
+  }
+
   async stockIn(tx: Prisma.TransactionClient, c: StockChange) {
+    if (!(await this.tracked(tx, c.variantId))) return;
     await tx.productVariant.update({ where: { id: c.variantId }, data: { stockQuantity: { increment: c.quantity } } });
     await tx.stockMovement.create({ data: { ...c, quantity: c.quantity } });
   }
@@ -39,6 +46,7 @@ export class InventoryService {
    * selling the last piece at the same moment cannot both succeed.
    */
   async stockOut(tx: Prisma.TransactionClient, c: StockChange, sku: string) {
+    if (!(await this.tracked(tx, c.variantId))) return;
     const res = await tx.productVariant.updateMany({
       where: { id: c.variantId, stockQuantity: { gte: c.quantity } },
       data: { stockQuantity: { decrement: c.quantity } },

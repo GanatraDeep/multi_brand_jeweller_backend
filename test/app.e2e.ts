@@ -43,7 +43,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -454,5 +454,182 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       .expect(200);
     expect((await readSheet(xlsx.body as Buffer))[0][0]).toBe('Daily closing');
     await http().get('/admin/reports/stock').query({ from: '2026-02-01', to: '2026-01-01' }).set(auth()).expect(400);
+  });
+  it('keeps stock per product or not at all when asked', async () => {
+    const cat = await http()
+      .post('/admin/categories')
+      .set(auth())
+      .send({
+        name: 'Necklace sets',
+        slug: 'necklace-sets',
+        skuPrefix: 'ns',
+        stockByVariant: false,
+        attributes: [{ name: 'Finish', values: ['Antique', 'Matte'] }],
+      })
+      .expect(201);
+    const set = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Bridal set', categoryId: cat.body.id, variants: [{ Finish: 'Antique' }, { Finish: 'Matte' }] })
+      .expect(201);
+    expect(set.body.variants.map((v: { sku: string }) => v.sku)).toEqual(['NS001']);
+    expect(set.body.options).toEqual({ Finish: ['Antique', 'Matte'] });
+
+    const custom = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Custom name ring', categoryId, trackStock: false })
+      .expect(201);
+    const sale = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .send({ companyId, items: [{ sku: custom.body.sku, quantity: 3, unitPrice: 500 }] })
+      .expect(201);
+    expect(sale.body.total).toBe('1500');
+    const after = await http().get(`/admin/products/${custom.body.id}`).set(auth()).expect(200);
+    expect(after.body.stockQuantity).toBe(0);
+    // Turning tracking on makes stock count again.
+    await http().patch(`/admin/products/${custom.body.id}`).set(auth()).send({ trackStock: true }).expect(200);
+    await http()
+      .post('/admin/sales')
+      .set(auth())
+      .send({ companyId, items: [{ sku: custom.body.sku, quantity: 1, unitPrice: 500 }] })
+      .expect(409);
+  });
+
+  it('bulk deletes products, archiving those with history', async () => {
+    const fresh = await http().post('/admin/products').set(auth()).send({ name: 'Unused ring', categoryId }).expect(201);
+    const sold = await http().get('/admin/products').set(auth()).query({ search: 'Gold ring' }).expect(200);
+    const res = await http()
+      .post('/admin/products/bulk')
+      .set(auth())
+      .send({ action: 'delete', ids: [fresh.body.id, sold.body.items[0].id] })
+      .expect(201);
+    expect(res.body).toMatchObject({ deleted: 1, archived: 1 });
+    await http().get(`/admin/products/${fresh.body.id}`).set(auth()).expect(404);
+    expect((await http().get(`/admin/products/${sold.body.items[0].id}`).set(auth())).body.status).toBe('ARCHIVED');
+    await http()
+      .post('/admin/products/bulk')
+      .set(auth())
+      .send({ action: 'activate', ids: [sold.body.items[0].id] })
+      .expect(201);
+  });
+
+  it('deletes only empty categories', async () => {
+    const empty = await http()
+      .post('/admin/categories')
+      .set(auth())
+      .send({ name: 'Anklets', slug: 'anklets', skuPrefix: 'AK' })
+      .expect(201);
+    const res = await http()
+      .post('/admin/categories/delete')
+      .set(auth())
+      .send({ ids: [categoryId] })
+      .expect(409);
+    expect(res.body.message).toContain('Rings');
+    expect(
+      (
+        await http()
+          .post('/admin/categories/delete')
+          .set(auth())
+          .send({ ids: [empty.body.id] })
+          .expect(201)
+      ).body,
+    ).toEqual({ deleted: 1 });
+  });
+
+  it('holds changes for approval and applies them once approved', async () => {
+    const user = await http()
+      .post('/admin/users')
+      .set(auth())
+      .send({ email: 'clerk@test.local', name: 'Clerk', password: 'secret123' })
+      .expect(201);
+    await http()
+      .put(`/admin/users/${user.body.id}/memberships`)
+      .set(auth())
+      .send([{ companyId, permissions: ['products.read', 'products.write', 'prices.write'] }])
+      .expect(200);
+    const login = await http().post('/auth/login').send({ email: 'clerk@test.local', password: 'secret123' }).expect(200);
+    const clerk = { Authorization: `Bearer ${login.body.accessToken}` };
+
+    await http()
+      .put('/admin/approvals/rules')
+      .set(auth())
+      .send([{ action: 'category.update' }, { action: 'product.prices', appliesTo: 'USERS', userIds: [user.body.id] }])
+      .expect(200);
+    await http().put('/admin/approvals/rules').set(clerk).send([]).expect(403);
+
+    const held = await http().patch(`/admin/categories/${categoryId}`).set(clerk).send({ name: 'Finger rings' }).expect(202);
+    expect(held.body).toMatchObject({
+      approvalRequired: true,
+      request: { action: 'category.update', status: 'PENDING', summary: 'Edit category Rings' },
+    });
+    const cats = await http().get('/admin/categories').set(auth()).expect(200);
+    expect(cats.body.find((c: { id: string }) => c.id === categoryId).name).toBe('Rings');
+    // The owner is never held.
+    await http().patch(`/admin/categories/${categoryId}`).set(auth()).send({ isActive: true }).expect(200);
+
+    expect((await http().get('/admin/approvals/count').set(auth())).body).toEqual({ pending: 1 });
+    await http().post(`/admin/approvals/${held.body.request.id}/approve`).set(clerk).send({}).expect(403);
+    const ok = await http().post(`/admin/approvals/${held.body.request.id}/approve`).set(auth()).send({ note: 'fine' }).expect(201);
+    expect(ok.body.status).toBe('APPROVED');
+    const after = await http().get('/admin/categories').set(auth()).expect(200);
+    expect(after.body.find((c: { id: string }) => c.id === categoryId).name).toBe('Finger rings');
+    await http().post(`/admin/approvals/${held.body.request.id}/approve`).set(auth()).send({}).expect(409);
+
+    const products = await http().get('/admin/products').set(auth()).query({ search: 'Silver ring' }).expect(200);
+    const price = await http()
+      .put(`/admin/products/${products.body.items[0].id}/listings`)
+      .set(clerk)
+      .send({ storefrontId, price: 150 })
+      .expect(202);
+    expect(price.body.request.summary).toBe('Price of Silver ring (RG002) on Fezy Fashion: ₹100 → ₹150');
+    await http().post(`/admin/approvals/${price.body.request.id}/reject`).set(auth()).send({ note: 'Too high' }).expect(201);
+    const mine = await http().get('/admin/approvals').set(clerk).expect(200);
+    expect(mine.body.map((r: { status: string }) => r.status).sort()).toEqual(['APPROVED', 'REJECTED']);
+    await http().put('/admin/approvals/rules').set(auth()).send([]).expect(200);
+  });
+
+  it('imports categories from a sheet, updating existing prefixes', async () => {
+    const csv =
+      'Name,SKU prefix,Stock by variation,Variations\nToe rings,TR,No,Size: Free | Finish: Oxidised\nFinger rings,rg,yes,"Size: 5, 6, 7"\nBad,R1,maybe,\n';
+    const preview = await http()
+      .post('/admin/import/categories/preview')
+      .set(auth())
+      .attach('file', Buffer.from(csv), 'cats.csv')
+      .expect(201);
+    expect(preview.body).toMatchObject({ total: 3, valid: 2 });
+    expect(preview.body.rows[0]).toMatchObject({
+      action: 'create',
+      stockByVariant: false,
+      attributes: [
+        { name: 'Size', values: ['Free'] },
+        { name: 'Finish', values: ['Oxidised'] },
+      ],
+    });
+    expect(preview.body.rows[1]).toMatchObject({ action: 'update', warnings: ['Updates the existing Finger rings category'] });
+    expect(preview.body.rows[2].errors).toEqual(['SKU prefix must be 1 to 6 letters', 'Stock by variation must be Yes or No']);
+    const done = await http().post('/admin/import/categories').set(auth()).attach('file', Buffer.from(csv), 'cats.csv').expect(201);
+    expect(done.body.saved.map((c: { name: string; created: boolean }) => [c.name, c.created])).toEqual([
+      ['Toe rings', true],
+      ['Finger rings', false],
+    ]);
+    const cats = await http().get('/admin/categories').set(auth()).expect(200);
+    const rings = cats.body.find((c: { id: string }) => c.id === categoryId);
+    expect(rings.attributes.map((a: { values: string[] }) => a.values)).toEqual([['5', '6', '7']]);
+  });
+
+  it('remembers list view settings per person', async () => {
+    await http()
+      .put('/auth/me/preferences')
+      .set(auth())
+      .send({ views: { products: { layout: 'list', imageSize: 'lg', columns: ['sku', 'stock'], pageSize: 25 } } })
+      .expect(200);
+    expect((await http().get('/auth/me').set(auth())).body.preferences.views.products.imageSize).toBe('lg');
+    await http()
+      .put('/auth/me/preferences')
+      .set(auth())
+      .send({ views: { products: { imageSize: 'huge' } } })
+      .expect(400);
   });
 });

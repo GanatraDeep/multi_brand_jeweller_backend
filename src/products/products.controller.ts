@@ -1,18 +1,56 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Get, OnModuleInit, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
 import { z } from 'zod';
-import { RequirePermission } from '../common/decorators';
+import { ApprovalsService } from '../approvals/approvals.service';
+import { AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
-import { listingSchema, ListingInput, ProductInput, productQuerySchema, productSchema, updateProductSchema } from './products.schemas';
+import {
+  type BulkProductsInput,
+  bulkProductsSchema,
+  listingSchema,
+  ListingInput,
+  ProductInput,
+  productQuerySchema,
+  productSchema,
+  updateProductSchema,
+} from './products.schemas';
 import { ProductsService } from './products.service';
 
 const imagesSchema = z.object({
   images: z.array(z.object({ url: z.url(), alt: z.string().max(200).optional() })).max(20),
 });
+type UpdateInput = z.infer<typeof updateProductSchema>;
+
+const BULK_LABEL: Record<BulkProductsInput['action'], string> = {
+  delete: 'Delete',
+  archive: 'Archive',
+  activate: 'Activate',
+  draft: 'Move to draft',
+  trackStock: 'Turn on stock tracking for',
+  untrackStock: 'Turn off stock tracking for',
+};
 
 @Controller('admin/products')
-export class ProductsController {
-  constructor(private readonly products: ProductsService) {}
+export class ProductsController implements OnModuleInit {
+  constructor(
+    private readonly products: ProductsService,
+    private readonly approvals: ApprovalsService,
+  ) {}
+
+  onModuleInit() {
+    this.approvals.register('product.create', async (p) => {
+      // Excel imports hold all their rows in one request.
+      const bulk = (p as { bulk?: ProductInput[] }).bulk;
+      if (!bulk) return this.products.create(p as ProductInput);
+      for (const input of bulk) await this.products.create(input);
+    });
+    this.approvals.register('product.update', (p, id) => {
+      const bulk = (p as { bulk?: BulkProductsInput }).bulk;
+      return bulk ? this.products.bulk(bulk) : this.products.update(id!, p as UpdateInput);
+    });
+    this.approvals.register('product.prices', (p, id) => this.products.upsertListing(id!, p as ListingInput));
+    this.approvals.register('product.delete', (p) => this.products.bulk(p as BulkProductsInput));
+  }
 
   @RequirePermission(PERMISSIONS.productsRead)
   @Get()
@@ -28,14 +66,36 @@ export class ProductsController {
 
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post()
-  create(@Body(new ZodPipe(productSchema)) body: ProductInput) {
-    return this.products.create(body);
+  create(@CurrentUser() user: AuthUser, @Body(new ZodPipe(productSchema)) body: ProductInput) {
+    return this.approvals.gate(user, 'product.create', { summary: `New product ${body.name}`, payload: body }, () =>
+      this.products.create(body),
+    );
+  }
+
+  /** Bulk delete (archives products with history), archive, activate, draft or stock tracking on/off. */
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Post('bulk')
+  bulk(@CurrentUser() user: AuthUser, @Body(new ZodPipe(bulkProductsSchema)) body: BulkProductsInput) {
+    const action = body.action === 'delete' || body.action === 'archive' ? 'product.delete' : 'product.update';
+    const summary = `${BULK_LABEL[body.action]} ${body.ids.length} product${body.ids.length === 1 ? '' : 's'}`;
+    if (action === 'product.update') {
+      // Bulk status and tracking changes follow the product edit rule; applying runs the same bulk action.
+      return this.approvals.gate(user, action, { summary, payload: { bulk: body } }, () => this.products.bulk(body));
+    }
+    return this.approvals.gate(user, action, { summary, payload: body }, () => this.products.bulk(body));
   }
 
   @RequirePermission(PERMISSIONS.productsWrite)
   @Patch(':id')
-  update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(updateProductSchema)) body: z.infer<typeof updateProductSchema>) {
-    return this.products.update(id, body);
+  async update(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodPipe(updateProductSchema)) body: UpdateInput,
+  ) {
+    const p = await this.products.get(id);
+    return this.approvals.gate(user, 'product.update', { targetId: id, summary: `Edit ${p.name} (${p.sku})`, payload: body }, () =>
+      this.products.update(id, body),
+    );
   }
 
   @RequirePermission(PERMISSIONS.productsWrite)
@@ -44,13 +104,26 @@ export class ProductsController {
     return this.products.setImages(id, body.images);
   }
 
-  /**
-   * Sets the product's price, discount, MOQ and images for one storefront.
-   * TODO(phase 2): route price changes by non-admins through the approval workflow (PRD §29).
-   */
+  /** Sets the product's price, discount, MOQ and images for one storefront. Can need approval (PRD §29). */
   @RequirePermission(PERMISSIONS.pricesWrite)
   @Put(':id/listings')
-  upsertListing(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(listingSchema)) body: ListingInput) {
-    return this.products.upsertListing(id, body);
+  async upsertListing(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodPipe(listingSchema)) body: ListingInput,
+  ) {
+    const p = await this.products.get(id);
+    const sf = p.storefronts.find((s) => s.storefrontId === body.storefrontId);
+    const before = sf ? `₹${Number(sf.price)}` : 'not listed';
+    return this.approvals.gate(
+      user,
+      'product.prices',
+      {
+        targetId: id,
+        summary: `Price of ${p.name} (${p.sku}) on ${sf?.storefront.name ?? 'a storefront'}: ${before} → ₹${body.price}`,
+        payload: body,
+      },
+      () => this.products.upsertListing(id, body),
+    );
   }
 }
