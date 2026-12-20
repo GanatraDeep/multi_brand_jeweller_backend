@@ -27,6 +27,11 @@ export const productSchema = z.object({
   /** Off for made-to-order items: sales never check or reduce stock. */
   trackStock: z.boolean().default(true),
   listings: z.array(listingSchema).default([]),
+  /**
+   * Stock already on hand when the product is added directly: one number per variant, in the order of
+   * `variants`, or a single number when the product has one SKU. Ignored when stock is not tracked.
+   */
+  openingStock: z.array(z.number().int().min(0)).max(500).optional(),
 });
 
 export const updateProductSchema = productSchema

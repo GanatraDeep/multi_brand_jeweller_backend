@@ -33,8 +33,24 @@ export interface PurchaseLinePreview {
   name?: string;
   quantity?: number;
   unitCost?: number;
+  /** Set on rows for a design bought for the first time; rows with the same name and category form one product. */
+  newProduct?: { name: string; categoryId: string; categoryName: string; attributes: Record<string, string> };
   errors: string[];
   warnings: string[];
+}
+
+/** "Size: 6 | Color: Gold" → { Size: "6", Color: "Gold" }. */
+function parseVariation(value: string | undefined, errors: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (value ?? '').split('|')) {
+    if (!part.trim()) continue;
+    const [k, ...rest] = part.split(':');
+    const key = k?.trim();
+    const val = rest.join(':').trim();
+    if (!key || !val) errors.push(`Variation "${part.trim()}" should look like Size: 6`);
+    else out[key] = val;
+  }
+  return out;
 }
 
 const bold = (value: string) => ({ value, fontWeight: 'bold' as const, backgroundColor: '#F3EBDD' });
@@ -423,21 +439,43 @@ export class ImportsService {
       orderBy: { sku: 'asc' },
       select: { sku: true, product: { select: { costPrice: true } } },
     });
-    const rows: Row[] = sample.length ? sample.map((v, i) => [v.sku, 10 * (i + 1), Number(v.product.costPrice)]) : [['RG001', 10, 450]];
+    const category = await this.prisma.category.findFirst({ orderBy: { name: 'asc' }, select: { skuPrefix: true } });
+    const rows: Row[] = (sample.length ? sample : [{ sku: 'RG001', product: { costPrice: 450 } }]).map((v, i) => [
+      v.sku,
+      10 * (i + 1),
+      Number(v.product.costPrice),
+      null,
+      null,
+      null,
+    ]);
+    const prefix = category?.skuPrefix ?? 'RG';
+    rows.push(
+      [null, 4, 520, 'Lotus Pearl Ring', prefix, 'Size: 6 | Color: Gold'],
+      [null, 6, 520, 'Lotus Pearl Ring', prefix, 'Size: 7 | Color: Gold'],
+    );
     return writeXlsxFile([
       {
         sheet: 'Purchase lines',
-        data: [['SKU *', 'Quantity *', 'Unit cost'].map(bold), ...rows],
-        columns: [{ width: 18 }, { width: 14 }, { width: 14 }],
+        data: [['SKU', 'Quantity *', 'Unit cost', 'New product name', 'Category', 'Variation'].map(bold), ...rows],
+        columns: [{ width: 18 }, { width: 14 }, { width: 14 }, { width: 26 }, { width: 16 }, { width: 30 }],
         stickyRowsCount: 1,
       },
       {
         sheet: 'Help',
         data: [
           [bold('Column'), bold('What to enter')],
-          ['SKU *', 'Product or variant SKU, as printed on the barcode label (for example RG012 or RG012-02).'],
+          ['SKU', 'For products you already have: the product or variant SKU from the label (for example RG012 or RG012-02).'],
           ['Quantity *', 'Pieces received.'],
-          ['Unit cost', "Cost per piece. Leave empty to use the product's cost price."],
+          ['Unit cost', "Cost per piece. Leave empty to use the product's cost price. Required for new products."],
+          [
+            'New product name',
+            'For a design bought for the first time: leave SKU empty and give its name. It is created with the purchase.',
+          ],
+          ['Category', 'New products only: the category name or SKU prefix (for example Rings or RG). The SKU is given automatically.'],
+          [
+            'Variation',
+            'New products only, optional: one row per size or colour, like "Size: 6 | Color: Gold". Rows with the same name and category become one product.',
+          ],
         ],
         columns: [{ width: 16 }, { width: 100 }],
       },
@@ -452,7 +490,7 @@ export class ImportsService {
       ['sku', 'SKU'],
       ['quantity', 'Quantity'],
     ]
-      .filter(([k]) => !keys.has(k) && !(k === 'quantity' && keys.has('qty')))
+      .filter(([k]) => !keys.has(k) && !(k === 'quantity' && keys.has('qty')) && !(k === 'sku' && keys.has('newproductname')))
       .map(([, l]) => l);
     const skus = [...new Set(rows.map((r) => text(r.cells.sku)?.toUpperCase()).filter((s): s is string => !!s))];
     const variants = await this.prisma.productVariant.findMany({
@@ -466,13 +504,39 @@ export class ImportsService {
       select: { sku: true, variants: { select: { sku: true }, orderBy: { sku: 'asc' }, take: 3 } },
     });
     const variantHint = new Map(parents.map((p) => [p.sku.toUpperCase(), p.variants.map((v) => v.sku)]));
+    const categories = await this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } });
+    const findCategory = (v: string | undefined) =>
+      v ? categories.find((c) => c.skuPrefix.toUpperCase() === v.toUpperCase() || c.name.toLowerCase() === v.toLowerCase()) : undefined;
     const counts = new Map<string, number>();
     const lines: PurchaseLinePreview[] = rows.map(({ row, cells }) => {
       const errors: string[] = [];
       const warnings: string[] = [];
       const skuText = text(cells.sku)?.toUpperCase();
+      const newName = text(cells.newproductname ?? cells.productname ?? cells.name);
+      if (!skuText && newName) {
+        const categoryText = text(cells.category);
+        const category = findCategory(categoryText);
+        if (!categoryText) errors.push('Category is missing for the new product');
+        else if (!category) errors.push(`No category called ${categoryText}`);
+        const attributes = parseVariation(text(cells.variation ?? cells.variations), errors);
+        const quantity = num(cells.quantity ?? cells.qty, 'Quantity', errors, { min: 1, int: true });
+        if (quantity === undefined && !errors.some((e) => e.startsWith('Quantity'))) errors.push('Quantity is missing');
+        const unitCost = num(cells.unitcost ?? cells.cost ?? cells.rate, 'Unit cost', errors, { min: 0 });
+        if (unitCost === undefined && !errors.some((e) => e.startsWith('Unit cost')))
+          errors.push('Unit cost is missing for the new product');
+        const attrs = Object.values(attributes).join(' / ');
+        return {
+          row,
+          name: `${newName}${attrs ? ` (${attrs})` : ''}`,
+          quantity,
+          unitCost,
+          newProduct: category ? { name: newName, categoryId: category.id, categoryName: category.name, attributes } : undefined,
+          errors,
+          warnings,
+        };
+      }
       const v = skuText ? bySku.get(skuText) : undefined;
-      if (!skuText) errors.push('SKU is missing');
+      if (!skuText) errors.push('Give a SKU, or a new product name and category');
       else if (!v && variantHint.get(skuText)?.length)
         errors.push(`${skuText} has variants: use a variant SKU such as ${variantHint.get(skuText)!.join(', ')}`);
       else if (!v) errors.push(`No product with SKU ${skuText}`);

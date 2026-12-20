@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { paginate } from '../common/pagination';
 import { formatSku, variantSku } from '../catalog/sku';
 import type { Prisma } from '../generated/prisma/client';
+import { InventoryService } from '../inventory/inventory.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { BulkProductsInput, ListingInput, ProductInput } from './products.schemas';
 
@@ -12,9 +13,69 @@ const productInclude = {
   storefronts: { include: { storefront: { select: { id: true, name: true, slug: true } } } },
 } satisfies Prisma.ProductInclude;
 
+/**
+ * Creates a product inside a transaction: the next category SKU, its variants (or one SKU with options),
+ * images and storefront listings. Used for direct adds and for new designs on a purchase.
+ */
+export async function createProductInTx(tx: Prisma.TransactionClient, input: Omit<ProductInput, 'openingStock'>) {
+  // Atomic increment: concurrent creates in the same category never get the same number.
+  const category = await tx.category.update({
+    where: { id: input.categoryId },
+    data: { nextSkuNumber: { increment: 1 } },
+  });
+  const sku = formatSku(category.skuPrefix, category.nextSkuNumber - 1, category.skuPadding);
+
+  // Per-variant stock gives each combination its own SKU; otherwise one SKU, with the choices kept as options.
+  const byVariant = input.stockByVariant ?? category.stockByVariant;
+  const options: Record<string, string[]> = {};
+  if (!byVariant) {
+    for (const v of input.variants) {
+      for (const [k, val] of Object.entries(v)) {
+        const values = options[k] ?? [];
+        if (!values.includes(val)) values.push(val);
+        options[k] = values;
+      }
+    }
+  }
+  const variants =
+    input.variants.length === 0 || !byVariant
+      ? [{ sku, attributes: {} }]
+      : input.variants.map((attributes, i) => ({ sku: variantSku(sku, i + 1), attributes }));
+
+  const product = await tx.product.create({
+    data: {
+      sku,
+      name: input.name,
+      description: input.description,
+      categoryId: input.categoryId,
+      status: input.status,
+      costPrice: input.costPrice,
+      trackStock: input.trackStock,
+      options,
+      variants: { create: variants },
+      images: { create: input.images.map((img, i) => ({ ...img, sortOrder: i })) },
+    },
+    include: { images: true },
+  });
+
+  for (const listing of input.listings) {
+    await tx.storefrontProduct.create({ data: toListingData(product.id, product.images, listing) });
+  }
+  return tx.product.findUniqueOrThrow({ where: { id: product.id }, include: productInclude });
+}
+
+/** A new product's variants in the order of its `variants` input (RG001-01, -02 … -100 sorted by number). */
+export function variantsInOrder<T extends { sku: string }>(variants: T[]): T[] {
+  const n = (sku: string) => Number(sku.split('-').pop()) || 0;
+  return [...variants].sort((a, b) => n(a.sku) - n(b.sku));
+}
+
 @Injectable()
 export class ProductsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly inventory: InventoryService,
+  ) {}
 
   async list(q: { search?: string; categoryId?: string; status?: 'DRAFT' | 'ACTIVE' | 'ARCHIVED'; page: number; pageSize: number }) {
     const where: Prisma.ProductWhereInput = {
@@ -37,54 +98,30 @@ export class ProductsService {
     return withStock(product);
   }
 
-  /** Creates a product with an auto-generated category SKU, its variants, images and storefront listings. */
-  async create(input: ProductInput) {
+  /** Creates a product with an auto-generated category SKU, its variants, images, listings and any opening stock. */
+  async create(input: ProductInput, userId?: string) {
     return this.prisma
       .$transaction(async (tx) => {
-        // Atomic increment: concurrent creates in the same category never get the same number.
-        const category = await tx.category.update({
-          where: { id: input.categoryId },
-          data: { nextSkuNumber: { increment: 1 } },
-        });
-        const sku = formatSku(category.skuPrefix, category.nextSkuNumber - 1, category.skuPadding);
-
-        // Per-variant stock gives each combination its own SKU; otherwise one SKU, with the choices kept as options.
-        const byVariant = input.stockByVariant ?? category.stockByVariant;
-        const options: Record<string, string[]> = {};
-        if (!byVariant) {
-          for (const v of input.variants) {
-            for (const [k, val] of Object.entries(v)) {
-              const values = options[k] ?? [];
-              if (!values.includes(val)) values.push(val);
-              options[k] = values;
-            }
+        const product = await createProductInTx(tx, input);
+        const opening = input.openingStock ?? [];
+        if (product.trackStock && opening.some((q) => q > 0)) {
+          // A single-SKU product takes the total; otherwise quantities follow the variant order.
+          const perVariant = product.variants.length === 1 ? [opening.reduce((a, b) => a + b, 0)] : opening;
+          for (const [i, v] of variantsInOrder(product.variants).entries()) {
+            const quantity = perVariant[i] ?? 0;
+            if (quantity > 0)
+              await this.inventory.stockIn(tx, {
+                variantId: v.id,
+                quantity,
+                type: 'ADJUSTMENT',
+                unitCost: Number(product.costPrice),
+                note: 'Opening stock',
+                createdById: userId,
+              });
           }
+          return tx.product.findUniqueOrThrow({ where: { id: product.id }, include: productInclude });
         }
-        const variants =
-          input.variants.length === 0 || !byVariant
-            ? [{ sku, attributes: {} }]
-            : input.variants.map((attributes, i) => ({ sku: variantSku(sku, i + 1), attributes }));
-
-        const product = await tx.product.create({
-          data: {
-            sku,
-            name: input.name,
-            description: input.description,
-            categoryId: input.categoryId,
-            status: input.status,
-            costPrice: input.costPrice,
-            trackStock: input.trackStock,
-            options,
-            variants: { create: variants },
-            images: { create: input.images.map((img, i) => ({ ...img, sortOrder: i })) },
-          },
-          include: { images: true },
-        });
-
-        for (const listing of input.listings) {
-          await tx.storefrontProduct.create({ data: toListingData(product.id, product.images, listing) });
-        }
-        return tx.product.findUniqueOrThrow({ where: { id: product.id }, include: productInclude });
+        return product;
       })
       .then(withStock);
   }

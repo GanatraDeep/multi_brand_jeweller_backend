@@ -632,4 +632,90 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       .send({ views: { products: { imageSize: 'huge' } } })
       .expect(400);
   });
+
+  it('creates new designs from a purchase and takes opening stock on direct adds', async () => {
+    const company = { 'X-Company-Id': companyId };
+    const bill = await http()
+      .post('/admin/purchases')
+      .set(auth())
+      .set(company)
+      .send({
+        supplierName: 'Supplier N',
+        items: [
+          { sku: 'RG001', quantity: 1, unitCost: 50 },
+          {
+            newProduct: { name: 'Lotus ring', categoryId, variants: [{ Size: '6' }, { Size: '7' }], stockByVariant: true },
+            unitCost: 120,
+            quantities: [3, 0],
+          },
+          {
+            newProduct: { name: 'Leaf ring', categoryId, variants: [{ Size: '6' }, { Size: '7' }], stockByVariant: false },
+            unitCost: 80,
+            quantities: [2, 5],
+          },
+        ],
+      })
+      .expect(201);
+    expect(bill.body.total).toBe('970');
+    const lotus = (await http().get('/admin/products').set(auth()).query({ search: 'Lotus ring' })).body.items[0];
+    expect(lotus).toMatchObject({ costPrice: '120', stockQuantity: 3 });
+    expect(lotus.variants.map((v: { stockQuantity: number }) => v.stockQuantity)).toEqual([3, 0]);
+    const leaf = (await http().get('/admin/products').set(auth()).query({ search: 'Leaf ring' })).body.items[0];
+    expect(leaf).toMatchObject({ stockQuantity: 7, options: { Size: ['6', '7'] } });
+    expect(leaf.variants).toHaveLength(1);
+
+    await http()
+      .post('/admin/purchases')
+      .set(auth())
+      .set(company)
+      .send({ items: [{ newProduct: { name: 'Empty', categoryId }, unitCost: 1, quantities: [0] }] })
+      .expect(400);
+
+    // Someone who may buy but not add products can't create a design through a purchase.
+    await http().post('/admin/users').set(auth()).send({ email: 'buyer@test.local', name: 'Buyer', password: 'secret123' }).expect(201);
+    const buyerId = (await http().get('/admin/users').set(auth())).body.find((u: { email: string }) => u.email === 'buyer@test.local').id;
+    await http()
+      .put(`/admin/users/${buyerId}/memberships`)
+      .set(auth())
+      .send([{ companyId, permissions: ['purchases.read', 'purchases.write'] }])
+      .expect(200);
+    const login = await http().post('/auth/login').send({ email: 'buyer@test.local', password: 'secret123' }).expect(200);
+    await http()
+      .post('/admin/purchases')
+      .set({ Authorization: `Bearer ${login.body.accessToken}` })
+      .set(company)
+      .send({ items: [{ newProduct: { name: 'Sneaky', categoryId }, unitCost: 1, quantities: [1] }] })
+      .expect(403);
+
+    const direct = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Opening ring', categoryId, variants: [{ Size: '5' }, { Size: '6' }], stockByVariant: true, openingStock: [4, 1] })
+      .expect(201);
+    expect(direct.body.stockQuantity).toBe(5);
+  });
+
+  it('reads new-product rows from the purchase sheet', async () => {
+    const csv = [
+      'SKU,Quantity,Unit cost,New product name,Category,Variation',
+      ',4,500,Moon ring,RG,Size: 6 | Color: Gold',
+      ',2,500,Moon ring,rg,Size: 7',
+      ',1,,Star ring,Nope,',
+      ',1,10,,,',
+    ].join('\n');
+    const res = await http()
+      .post('/admin/import/purchase-lines/preview')
+      .set(auth())
+      .attach('file', Buffer.from(csv), 'lines.csv')
+      .expect(201);
+    expect(res.body.columnsMissing).toEqual([]);
+    expect(res.body.lines[0]).toMatchObject({
+      name: 'Moon ring (6 / Gold)',
+      quantity: 4,
+      newProduct: { name: 'Moon ring', categoryId, attributes: { Size: '6', Color: 'Gold' } },
+      errors: [],
+    });
+    expect(res.body.lines[2].errors).toEqual(['No category called Nope', 'Unit cost is missing for the new product']);
+    expect(res.body.lines[3].errors).toEqual(['Give a SKU, or a new product name and category']);
+  });
 });

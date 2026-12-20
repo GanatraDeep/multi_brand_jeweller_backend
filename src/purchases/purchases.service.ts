@@ -8,6 +8,32 @@ import { type PaymentInput, paymentMethodSchema, paymentStatusFor } from '../com
 import { InventoryService } from '../inventory/inventory.service';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
+import { createProductInTx, variantsInOrder } from '../products/products.service';
+import { productSchema } from '../products/products.schemas';
+
+const existingLineSchema = z.object({
+  sku: z.string().min(1),
+  quantity: z.number().int().min(1),
+  unitCost: z.number().min(0),
+});
+
+/**
+ * A design bought for the first time: the product is created with the purchase. `quantities` follows the
+ * order of `newProduct.variants` (one number when the product has a single SKU); its cost is the unit cost.
+ */
+const newProductLineSchema = z
+  .object({
+    newProduct: productSchema.omit({ costPrice: true, openingStock: true }),
+    unitCost: z.number().min(0).multipleOf(0.01),
+    quantities: z.array(z.number().int().min(0)).min(1).max(500),
+  })
+  .refine((l) => l.quantities.some((q) => q > 0), { message: 'Enter a quantity for the new product', path: ['quantities'] });
+
+export type NewProductLine = z.infer<typeof newProductLineSchema>;
+export const isNewProductLine = (l: PurchaseInput['items'][number]): l is NewProductLine => 'newProduct' in l;
+/** Pieces on a purchase line, for summaries. */
+export const linePieces = (l: PurchaseInput['items'][number]) =>
+  isNewProductLine(l) ? l.quantities.reduce((a, b) => a + b, 0) : l.quantity;
 
 export const purchaseSchema = z.object({
   /** Optional: the company whose books the bill belongs in. Omitted = central purchase. */
@@ -16,7 +42,10 @@ export const purchaseSchema = z.object({
   /** Creates the supplier on the fly when no supplierId is given. */
   supplierName: z.string().min(1).optional(),
   purchaseDate: z.coerce.date().optional(),
-  items: z.array(z.object({ sku: z.string().min(1), quantity: z.number().int().min(1), unitCost: z.number().min(0) })).min(1),
+  items: z
+    .array(z.union([existingLineSchema, newProductLineSchema]))
+    .min(1)
+    .max(500),
   amountPaid: z.number().min(0).default(0),
   paymentMethod: paymentMethodSchema.optional(),
   notes: z.string().optional(),
@@ -37,20 +66,36 @@ export class PurchasesService {
   create(companyId: string | undefined, userId: string, input: PurchaseInput) {
     const central = !companyId;
     return this.prisma.$transaction(async (tx) => {
+      const existing = input.items.filter((i) => !isNewProductLine(i)) as { sku: string; quantity: number; unitCost: number }[];
       const variants = await this.inventory.variantsBySku(
         tx,
-        input.items.map((i) => i.sku),
+        existing.map((i) => i.sku),
       );
       let supplierId = input.supplierId;
       if (!supplierId && input.supplierName) {
         supplierId = (await tx.supplier.create({ data: { companyId: companyId ?? null, name: input.supplierName } })).id;
       }
-      const lines = input.items.map((i) => ({
-        variantId: variants.get(i.sku)!.id,
-        quantity: i.quantity,
-        unitCost: i.unitCost,
-        lineTotal: round2(i.quantity * i.unitCost),
-      }));
+      const lines: { variantId: string; quantity: number; unitCost: number; lineTotal: number }[] = [];
+      for (const i of input.items) {
+        if (!isNewProductLine(i)) {
+          lines.push({
+            variantId: variants.get(i.sku)!.id,
+            quantity: i.quantity,
+            unitCost: i.unitCost,
+            lineTotal: round2(i.quantity * i.unitCost),
+          });
+          continue;
+        }
+        const product = await createProductInTx(tx, { ...i.newProduct, costPrice: i.unitCost });
+        const ordered = variantsInOrder(product.variants);
+        // One SKU (no variations, or one stock count for all of them) takes the total.
+        const quantities = ordered.length === 1 ? [i.quantities.reduce((a, b) => a + b, 0)] : i.quantities;
+        for (const [k, v] of ordered.entries()) {
+          const quantity = quantities[k] ?? 0;
+          if (quantity > 0) lines.push({ variantId: v.id, quantity, unitCost: i.unitCost, lineTotal: round2(quantity * i.unitCost) });
+        }
+      }
+      if (!lines.length) throw new ConflictException('A purchase needs at least one piece');
       const total = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
       const seq = await nextCounter(tx, central ? 'purchase:central' : `purchase:${companyId}`);
 

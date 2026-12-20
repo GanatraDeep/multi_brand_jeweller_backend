@@ -38,10 +38,10 @@ export class ProductsController implements OnModuleInit {
   ) {}
 
   onModuleInit() {
-    this.approvals.register('product.create', async (p) => {
+    this.approvals.register('product.create', async (p, _id, approver) => {
       // Excel imports hold all their rows in one request.
       const bulk = (p as { bulk?: ProductInput[] }).bulk;
-      if (!bulk) return this.products.create(p as ProductInput);
+      if (!bulk) return this.products.create(p as ProductInput, approver.id);
       for (const input of bulk) await this.products.create(input);
     });
     this.approvals.register('product.update', (p, id) => {
@@ -68,7 +68,7 @@ export class ProductsController implements OnModuleInit {
   @Post()
   create(@CurrentUser() user: AuthUser, @Body(new ZodPipe(productSchema)) body: ProductInput) {
     return this.approvals.gate(user, 'product.create', { summary: `New product ${body.name}`, payload: body }, () =>
-      this.products.create(body),
+      this.products.create(body, user.id),
     );
   }
 
