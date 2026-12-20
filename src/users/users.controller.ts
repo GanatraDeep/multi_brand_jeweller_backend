@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { SuperAdminOnly } from '../common/decorators';
 import { ALL_PERMISSIONS, Permission } from '../common/permissions';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import { PrismaService } from '../prisma/prisma.service';
 
 const userSelect = {
@@ -26,7 +26,7 @@ const createUserSchema = z.object({
   isSuperAdmin: z.boolean().optional(),
 });
 
-const updateUserSchema = createUserSchema.partial().extend({ isActive: z.boolean().optional() });
+const updateUserSchema = patchSchema(createUserSchema).extend({ isActive: z.boolean().optional() });
 
 const membershipsSchema = z.array(
   z.object({

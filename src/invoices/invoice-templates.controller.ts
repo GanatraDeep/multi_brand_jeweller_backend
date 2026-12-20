@@ -15,7 +15,7 @@ import {
 import { z } from 'zod';
 import { RequirePermission, SuperAdminOnly } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BUILT_IN_TEMPLATES, type InvoiceTemplateInput, invoiceTemplateSchema, readTemplateSettings } from './invoice-template';
@@ -65,7 +65,7 @@ export class InvoiceTemplatesController {
   @Patch(':id')
   async update(
     @Param('id', ParseUUIDPipe) id: string,
-    @Body(new ZodPipe(invoiceTemplateSchema.partial())) body: Partial<InvoiceTemplateInput>,
+    @Body(new ZodPipe(patchSchema(invoiceTemplateSchema))) body: Partial<InvoiceTemplateInput>,
   ) {
     const found = await this.prisma.invoiceTemplate.findUnique({ where: { id } });
     if (!found) throw new NotFoundException();

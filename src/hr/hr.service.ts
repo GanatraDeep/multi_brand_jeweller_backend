@@ -1,3 +1,4 @@
+import { patchSchema } from '../common/zod.pipe';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
 import { type CompanyScopeValue, companyWhere } from '../common/decorators';
@@ -38,7 +39,7 @@ export const employeeSchema = z.object({
   status: z.enum(['ACTIVE', 'INACTIVE']).default('ACTIVE'),
 });
 export type EmployeeInput = z.infer<typeof employeeSchema>;
-export const updateEmployeeSchema = employeeSchema.partial().extend({ companyId: z.uuid() });
+export const updateEmployeeSchema = patchSchema(employeeSchema).extend({ companyId: z.uuid() });
 
 const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Use a month like 2026-12');
 export const registerQuerySchema = z.object({ month: month.optional(), status: z.enum(['ACTIVE', 'INACTIVE', 'ALL']).default('ACTIVE') });

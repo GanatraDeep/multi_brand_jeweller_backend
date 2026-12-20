@@ -14,7 +14,7 @@ import { z } from 'zod';
 import { ApprovalsService } from '../approvals/approvals.service';
 import { AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import { PrismaService } from '../prisma/prisma.service';
 import { type CategoryWrite, writeCategories } from './category-writes';
 
@@ -39,7 +39,7 @@ export const categorySchema = z.object({
   attributes: z.array(attributeSchema).optional(),
 });
 export type CategoryInput = z.infer<typeof categorySchema>;
-const updateSchema = categorySchema.partial();
+const updateSchema = patchSchema(categorySchema);
 const deleteSchema = z.object({ ids: z.array(z.uuid()).min(1).max(200) });
 
 @Controller('admin/categories')

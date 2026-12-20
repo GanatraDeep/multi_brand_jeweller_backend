@@ -1,3 +1,4 @@
+import { patchSchema } from '../common/zod.pipe';
 import { z } from 'zod';
 
 const money = z.number().min(0).multipleOf(0.01);
@@ -34,9 +35,9 @@ export const productSchema = z.object({
   openingStock: z.array(z.number().int().min(0)).max(500).optional(),
 });
 
-export const updateProductSchema = productSchema
-  .pick({ name: true, description: true, status: true, costPrice: true, trackStock: true })
-  .partial();
+export const updateProductSchema = patchSchema(
+  productSchema.pick({ name: true, description: true, status: true, costPrice: true, trackStock: true }),
+);
 
 export const bulkProductsSchema = z.object({
   ids: z.array(z.uuid()).min(1).max(500),

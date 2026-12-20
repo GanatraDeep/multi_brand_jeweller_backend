@@ -249,6 +249,14 @@ export const sectionSchema = z.discriminatedUnion('type', [
     showMap: z.boolean().default(false),
     mapQuery: text(200).optional(),
   }),
+  z.object({
+    ...base,
+    type: z.literal('posts'),
+    title: text(80).optional(),
+    /** Only posts with this tag; empty = the latest posts. */
+    tag: text(40).optional(),
+    limit: z.number().int().min(1).max(12).default(3),
+  }),
 ]);
 export type StoreSection = z.infer<typeof sectionSchema>;
 
@@ -264,6 +272,39 @@ export const pageSchema = z.object({
   isPublished: z.boolean().default(true),
 });
 export type StorePageInput = z.infer<typeof pageSchema>;
+
+const slugSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(120)
+  .regex(/^[a-z0-9]+(-[a-z0-9]+)*$/, 'Use lowercase letters, numbers and dashes');
+
+export const postSchema = z.object({
+  title: text(160).min(1),
+  slug: slugSchema,
+  excerpt: text(400).default(''),
+  coverUrl: url.nullable().optional(),
+  body: z.string().max(100_000).default(''),
+  tags: z.array(text(40).min(1)).max(12).default([]),
+  author: text(80).default(''),
+  productSkus: z.array(text(60).min(1)).max(12).default([]),
+  seo: z.object({ title: text(70).optional(), description: text(170).optional(), imageUrl: url.optional() }).default({}),
+  isPublished: z.boolean().default(false),
+  /** Back- or forward-date a post; defaults to the moment it is first published. */
+  publishedAt: z.coerce.date().nullable().optional(),
+});
+export type BlogPostInput = z.infer<typeof postSchema>;
+
+/** "Diwali gift guide 2026!" → "diwali-gift-guide-2026" */
+export function slugify(s: string) {
+  return s
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+}
 
 const sid = () => Math.random().toString(36).slice(2, 10);
 

@@ -3,7 +3,7 @@ import type { Prisma } from '../generated/prisma/client';
 import { z } from 'zod';
 import { RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import { PrismaService } from '../prisma/prisma.service';
 import { DEFAULT_LABEL_CONFIG, labelConfigSchema } from './label-config';
 
@@ -45,7 +45,7 @@ export class LabelsController {
 
   @RequirePermission(PERMISSIONS.productsWrite)
   @Patch(':id')
-  async update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(templateSchema.partial())) body: Partial<TemplateInput>) {
+  async update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(patchSchema(templateSchema))) body: Partial<TemplateInput>) {
     await this.find(id);
     return this.prisma.$transaction(async (tx) => {
       if (body.isDefault) await tx.labelTemplate.updateMany({ where: { id: { not: id } }, data: { isDefault: false } });

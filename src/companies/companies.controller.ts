@@ -1,7 +1,7 @@
 import { BadRequestException, Body, Controller, Get, NotFoundException, Param, ParseUUIDPipe, Patch, Post } from '@nestjs/common';
 import { z } from 'zod';
 import { AuthUser, CurrentUser, SuperAdminOnly } from '../common/decorators';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import { readTaxConfig, type TaxConfig, taxConfigSchema } from '../invoices/tax';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -57,7 +57,7 @@ export class CompaniesController {
   @Patch(':id')
   async update(
     @Param('id', ParseUUIDPipe) id: string,
-    @Body(new ZodPipe(companySchema.partial())) body: Partial<z.infer<typeof companySchema>>,
+    @Body(new ZodPipe(patchSchema(companySchema))) body: Partial<z.infer<typeof companySchema>>,
   ) {
     const exists = await this.prisma.company.findUnique({ where: { id } });
     if (!exists) throw new NotFoundException();

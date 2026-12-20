@@ -14,7 +14,7 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import { AuthUser, CurrentUser, SuperAdminOnly } from '../common/decorators';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import type { MailAccount, Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { emailLayout, MailService, PURPOSES } from './mail.service';
@@ -128,7 +128,7 @@ export class MailController {
   }
 
   @Patch('accounts/:id')
-  async update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(accountSchema.partial())) body: Partial<AccountInput>) {
+  async update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(patchSchema(accountSchema))) body: Partial<AccountInput>) {
     const current = await this.prisma.mailAccount.findUnique({ where: { id } });
     if (!current) throw new NotFoundException();
     if (body.isDefault === false && current.isDefault) throw new BadRequestException('Make another mailbox the default instead');

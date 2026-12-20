@@ -14,7 +14,7 @@ import {
   Put,
 } from '@nestjs/common';
 import { SuperAdminOnly } from '../common/decorators';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { defaultHomeSections, defaultPages, designSchema, pageSchema, readDesign, type StoreDesign, type StorePageInput } from './design';
@@ -47,8 +47,26 @@ export async function ensurePages(prisma: PrismaService, storefrontId: string) {
   });
 }
 
+/**
+ * A brand's design as the website shows it: when the owner has not set any menus yet, starter menus
+ * that point at the shop, the categories, the starter pages and (once there are posts) the blog.
+ */
+export async function liveDesign(prisma: PrismaService, sf: { id: string; theme: unknown }): Promise<StoreDesign> {
+  const design = readDesign(sf.theme);
+  if (design.header.menu.length || design.footer.columns.length) return design;
+  const [categories, posts] = await Promise.all([
+    prisma.category.findMany({
+      where: { isActive: true, products: { some: { status: 'ACTIVE', storefronts: { some: { storefrontId: sf.id, isVisible: true } } } } },
+      select: { name: true, slug: true },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.blogPost.count({ where: { storefrontId: sf.id, isPublished: true, publishedAt: { lte: new Date() } } }),
+  ]);
+  return starterMenus(design, categories, posts > 0);
+}
+
 /** Starter menus pointing at the shop, the categories and the starter pages. */
-export function starterMenus(design: StoreDesign, categories: { name: string; slug: string }[]): StoreDesign {
+export function starterMenus(design: StoreDesign, categories: { name: string; slug: string }[], blog = false): StoreDesign {
   if (design.header.menu.length || design.footer.columns.length) return design;
   return {
     ...design,
@@ -57,6 +75,7 @@ export function starterMenus(design: StoreDesign, categories: { name: string; sl
       menu: [
         { label: 'Shop all', url: '/shop', newTab: false, children: [] },
         ...categories.slice(0, 5).map((c) => ({ label: c.name, url: `/shop/${c.slug}`, newTab: false, children: [] })),
+        ...(blog ? [{ label: 'Journal', url: '/blog', newTab: false, children: [] }] : []),
         { label: 'About', url: '/pages/about', newTab: false, children: [] },
       ],
     },
@@ -76,6 +95,7 @@ export function starterMenus(design: StoreDesign, categories: { name: string; sl
           title: 'Company',
           links: [
             { label: 'About us', url: '/pages/about', newTab: false },
+            ...(blog ? [{ label: 'Journal', url: '/blog', newTab: false }] : []),
             { label: 'Privacy policy', url: '/pages/privacy-policy', newTab: false },
             { label: 'Terms & conditions', url: '/pages/terms', newTab: false },
           ],
@@ -100,8 +120,8 @@ export class StudioController {
 
   @Get('design')
   async design(@Param('storefrontId', ParseUUIDPipe) id: string) {
-    const sf = await this.storefront(id);
-    return readDesign(sf.theme);
+    // The menus the website shows today, so editing starts from them instead of from nothing.
+    return liveDesign(this.prisma, await this.storefront(id));
   }
 
   @SuperAdminOnly()
@@ -145,7 +165,7 @@ export class StudioController {
   async updatePage(
     @Param('storefrontId', ParseUUIDPipe) id: string,
     @Param('pageId', ParseUUIDPipe) pageId: string,
-    @Body(new ZodPipe(pageSchema.partial())) body: Partial<StorePageInput>,
+    @Body(new ZodPipe(patchSchema(pageSchema))) body: Partial<StorePageInput>,
   ) {
     const page = await this.prisma.storePage.findFirst({ where: { id: pageId, storefrontId: id } });
     if (!page) throw new NotFoundException();

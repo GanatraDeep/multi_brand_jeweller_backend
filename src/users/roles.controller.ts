@@ -2,7 +2,7 @@ import { Body, ConflictException, Controller, Delete, Get, HttpCode, Param, Pars
 import { z } from 'zod';
 import { SuperAdminOnly } from '../common/decorators';
 import { ALL_PERMISSIONS, Permission } from '../common/permissions';
-import { ZodPipe } from '../common/zod.pipe';
+import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -62,7 +62,7 @@ export class RolesController {
   }
 
   @Patch(':id')
-  update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(roleSchema.partial())) body: Partial<RoleInput>) {
+  update(@Param('id', ParseUUIDPipe) id: string, @Body(new ZodPipe(patchSchema(roleSchema))) body: Partial<RoleInput>) {
     return this.unique(() => this.prisma.role.update({ where: { id }, data: body, select: roleSelect }));
   }
 

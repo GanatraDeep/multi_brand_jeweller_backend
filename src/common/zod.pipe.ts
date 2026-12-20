@@ -16,3 +16,15 @@ export class ZodPipe<T extends z.ZodType> implements PipeTransform<unknown, z.in
     return result.data;
   }
 }
+
+/**
+ * Like `schema.partial()` but without the defaults: zod fills in a default for a missing key even on a
+ * partial schema, which would make a PATCH of one field reset the others. Here a missing key stays missing.
+ */
+export function patchSchema<T extends z.ZodObject>(schema: T): ReturnType<T['partial']> {
+  const shape: Record<string, z.ZodType> = {};
+  for (const [key, field] of Object.entries(schema.shape as Record<string, z.ZodType>)) {
+    shape[key] = (field instanceof z.ZodDefault ? (field.unwrap() as z.ZodType) : field).optional();
+  }
+  return z.object(shape) as unknown as ReturnType<T['partial']>;
+}

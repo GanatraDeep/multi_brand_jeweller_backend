@@ -6,8 +6,7 @@ import { ZodPipe } from '../common/zod.pipe';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorefrontsService } from '../storefronts/storefronts.service';
-import { readDesign } from '../storefronts/design';
-import { ensurePages, starterMenus } from '../storefronts/studio.controller';
+import { ensurePages, liveDesign } from '../storefronts/studio.controller';
 import { pickImages, presentPrice } from './store-presenter';
 
 /** "Colour:Gold|Silver;Size:7" → [["Colour", ["Gold", "Silver"]], ["Size", ["7"]]] */
@@ -29,6 +28,22 @@ function parseAttrs(raw?: string): [string, string[]][] {
     .filter(([name, values]) => name && values.length)
     .slice(0, 10);
 }
+
+const blogQuery = z.object({
+  tag: z.string().trim().max(40).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(48).default(12),
+});
+
+const postCard = {
+  slug: true,
+  title: true,
+  excerpt: true,
+  coverUrl: true,
+  tags: true,
+  author: true,
+  publishedAt: true,
+} satisfies Prisma.BlogPostSelect;
 
 const productsQuery = z.object({
   category: z.string().optional(),
@@ -83,12 +98,7 @@ export class StoreController {
   async config(@Headers() h: StoreHeaders) {
     const sf = await this.storefront(h);
     const settings = (sf.settings ?? {}) as Record<string, unknown>;
-    const categories = await this.prisma.category.findMany({
-      where: { isActive: true, products: { some: { status: 'ACTIVE', storefronts: { some: { storefrontId: sf.id, isVisible: true } } } } },
-      select: { name: true, slug: true },
-      orderBy: { name: 'asc' },
-    });
-    const design = starterMenus(readDesign(sf.theme), categories);
+    const design = await liveDesign(this.prisma, sf);
     return {
       id: sf.id,
       name: sf.name,
@@ -110,6 +120,45 @@ export class StoreController {
     if (!page) throw new NotFoundException();
     const sections = (Array.isArray(page.sections) ? page.sections : []) as { enabled?: boolean }[];
     return { slug: page.slug, title: page.title, seo: page.seo, sections: sections.filter((s) => s.enabled !== false) };
+  }
+
+  /** Live posts: published, with a publish date that has come. */
+  private livePosts(storefrontId: string): Prisma.BlogPostWhereInput {
+    return { storefrontId, isPublished: true, publishedAt: { lte: new Date() } };
+  }
+
+  @Get('blog')
+  async blog(@Headers() h: StoreHeaders, @Query(new ZodPipe(blogQuery)) q: z.infer<typeof blogQuery>) {
+    const sf = await this.storefront(h);
+    const live = this.livePosts(sf.id);
+    const where: Prisma.BlogPostWhereInput = { ...live, ...(q.tag && { tags: { has: q.tag } }) };
+    const [items, total, tagRows] = await Promise.all([
+      this.prisma.blogPost.findMany({ where, select: postCard, orderBy: { publishedAt: 'desc' }, ...paginate(q.page, q.pageSize) }),
+      this.prisma.blogPost.count({ where }),
+      this.prisma.blogPost.findMany({ where: live, select: { tags: true } }),
+    ]);
+    const counts = new Map<string, number>();
+    for (const t of tagRows.flatMap((r) => r.tags)) counts.set(t, (counts.get(t) ?? 0) + 1);
+    const tags = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name, count]) => ({ name, count }));
+    return { items, total, page: q.page, pageSize: q.pageSize, tags };
+  }
+
+  @Get('blog/:slug')
+  async post(@Headers() h: StoreHeaders, @Param('slug') slug: string) {
+    const sf = await this.storefront(h);
+    const live = this.livePosts(sf.id);
+    const post = await this.prisma.blogPost.findFirst({
+      where: { ...live, slug },
+      select: { ...postCard, body: true, productSkus: true, seo: true },
+    });
+    if (!post) throw new NotFoundException();
+    const related = await this.prisma.blogPost.findMany({
+      where: { ...live, slug: { not: slug }, ...(post.tags.length && { tags: { hasSome: post.tags } }) },
+      select: postCard,
+      orderBy: { publishedAt: 'desc' },
+      take: 3,
+    });
+    return { ...post, related };
   }
 
   @Get('categories')

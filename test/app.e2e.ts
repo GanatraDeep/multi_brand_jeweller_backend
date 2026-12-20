@@ -45,7 +45,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -1010,6 +1010,8 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const store = () => ({ 'X-Storefront-Host': 'fezy.test' });
     const design = await http().get(`/admin/storefronts/${storefrontId}/design`).set(auth()).expect(200);
     expect(design.body).toMatchObject({ fonts: { heading: 'Fraunces' }, filters: { pageSize: 24 } });
+    // The studio starts from the menus the website shows.
+    expect(design.body.header.menu[0]).toMatchObject({ label: 'Shop all', url: '/shop' });
 
     const config = await http().get('/store/config').set(store()).expect(200);
     expect(config.body.theme.header.menu[0]).toMatchObject({ label: 'Shop all', url: '/shop' });
@@ -1076,5 +1078,60 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(nowhere.body.total).toBe(0);
     expect(sized.body.total).toBeGreaterThanOrEqual(0);
     await http().get('/store/products').query({ sort: 'name_asc', inStock: 'true' }).set(store()).expect(200);
+  });
+
+  it('runs a blog per storefront with drafts, scheduled posts and tags', async () => {
+    const store = () => ({ 'X-Storefront-Host': 'fezy.test' });
+    const posts = `/admin/storefronts/${storefrontId}/posts`;
+    const guide = await http()
+      .post(posts)
+      .set(auth())
+      .send({ title: 'Diwali gift guide', slug: 'diwali-gift-guide', tags: ['Gifting', 'Festive'], body: '## Under 999\n\nJhumkas.' })
+      .expect(201);
+    expect(guide.body).toMatchObject({ isPublished: false, publishedAt: null });
+    await http().get('/store/blog/diwali-gift-guide').set(store()).expect(404);
+
+    const live = await http().patch(`${posts}/${guide.body.id}`).set(auth()).send({ isPublished: true }).expect(200);
+    expect(live.body.publishedAt).toBeTruthy();
+    await http()
+      .post(posts)
+      .set(auth())
+      .send({ title: 'Care tips', slug: 'care-tips', tags: ['Care'], isPublished: true, productSkus: ['RG001'] })
+      .expect(201);
+    // Scheduled for next week: saved as published but not shown yet.
+    await http()
+      .post(posts)
+      .set(auth())
+      .send({
+        title: 'Wedding season',
+        slug: 'wedding-season',
+        tags: ['Festive'],
+        isPublished: true,
+        publishedAt: new Date(Date.now() + 7 * 864e5),
+      })
+      .expect(201);
+    await http().post(posts).set(auth()).send({ title: 'Again', slug: 'care-tips' }).expect(409);
+    await http().post(posts).set(auth()).send({ title: 'Bad', slug: 'Not ok!' }).expect(400);
+
+    const blog = await http().get('/store/blog').set(store()).expect(200);
+    expect(blog.body.total).toBe(2);
+    expect(blog.body.items[0]).not.toHaveProperty('body');
+    expect(blog.body.tags).toEqual(
+      expect.arrayContaining([
+        { name: 'Festive', count: 1 },
+        { name: 'Care', count: 1 },
+      ]),
+    );
+    const festive = await http().get('/store/blog').query({ tag: 'Festive' }).set(store()).expect(200);
+    expect(festive.body.items.map((p: { slug: string }) => p.slug)).toEqual(['diwali-gift-guide']);
+    // Starter menus link the blog once it has posts (this brand has its own menu by now).
+    expect((await http().get('/store/config').set(store()).expect(200)).body.theme.header.menu).toHaveLength(1);
+    const post = await http().get('/store/blog/care-tips').set(store()).expect(200);
+    expect(post.body).toMatchObject({ title: 'Care tips', productSkus: ['RG001'], related: [] });
+
+    const admin = await http().get(posts).query({ status: 'published' }).set(auth()).expect(200);
+    expect(admin.body.total).toBe(3);
+    await http().delete(`${posts}/${guide.body.id}`).set(auth()).expect(204);
+    await http().get('/store/blog/diwali-gift-guide').set(store()).expect(404);
   });
 });
