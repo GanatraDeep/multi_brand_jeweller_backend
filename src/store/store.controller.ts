@@ -1,4 +1,4 @@
-import { Controller, Get, Headers, NotFoundException, Param, Query } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, NotFoundException, Param, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { Public } from '../common/decorators';
 import { paginate } from '../common/pagination';
@@ -6,7 +6,9 @@ import { ZodPipe } from '../common/zod.pipe';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorefrontsService } from '../storefronts/storefronts.service';
+import { describe, toRule } from '../storefronts/discounts';
 import { ensurePages, liveDesign } from '../storefronts/studio.controller';
+import { CartService } from './cart.service';
 import { pickImages, presentPrice } from './store-presenter';
 
 /** "Colour:Gold|Silver;Size:7" → [["Colour", ["Gold", "Silver"]], ["Size", ["7"]]] */
@@ -45,6 +47,11 @@ const postCard = {
   publishedAt: true,
 } satisfies Prisma.BlogPostSelect;
 
+const quoteBody = z.object({
+  items: z.array(z.object({ sku: z.string().trim().min(1).max(60), quantity: z.number().int().min(1).max(999) })).max(100),
+  code: z.string().trim().max(30).nullable().optional(),
+});
+
 const productsQuery = z.object({
   category: z.string().optional(),
   search: z.string().optional(),
@@ -76,6 +83,7 @@ export class StoreController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storefronts: StorefrontsService,
+    private readonly cart: CartService,
   ) {}
 
   private async storefront(h: StoreHeaders) {
@@ -159,6 +167,51 @@ export class StoreController {
       take: 3,
     });
     return { ...post, related };
+  }
+
+  /** Offers the brand shows on its website: running sales and public coupon codes. */
+  @Get('offers')
+  async offers(@Headers() h: StoreHeaders) {
+    const sf = await this.storefront(h);
+    const now = new Date();
+    const rows = await this.prisma.discount.findMany({
+      where: {
+        storefrontId: sf.id,
+        isActive: true,
+        showOnSite: true,
+        AND: [{ OR: [{ startsAt: null }, { startsAt: { lte: now } }] }, { OR: [{ endsAt: null }, { endsAt: { gt: now } }] }],
+      },
+      orderBy: [{ kind: 'asc' }, { createdAt: 'desc' }],
+    });
+    const names = new Map((await this.prisma.category.findMany({ select: { slug: true, name: true } })).map((c) => [c.slug, c.name]));
+    return rows
+      .filter((d) => d.usageLimit === null || d.usedCount < d.usageLimit)
+      .map((d) => {
+        const r = toRule(d);
+        return {
+          id: d.id,
+          name: d.name,
+          kind: d.kind,
+          code: d.code,
+          type: d.type,
+          value: r.value,
+          minOrder: r.minOrder,
+          scope: d.scope,
+          categorySlugs: d.categorySlugs,
+          productSkus: d.productSkus,
+          endsAt: d.endsAt,
+          firstOrderOnly: d.firstOrderOnly,
+          summary: describe(r, names),
+        };
+      });
+  }
+
+  /** Prices a bag with today's prices and offers; also checks a coupon code. */
+  @Post('cart/quote')
+  @HttpCode(200)
+  async quote(@Headers() h: StoreHeaders, @Body(new ZodPipe(quoteBody)) body: z.infer<typeof quoteBody>) {
+    const sf = await this.storefront(h);
+    return this.cart.quote(sf, body.items, { code: body.code });
   }
 
   @Get('categories')

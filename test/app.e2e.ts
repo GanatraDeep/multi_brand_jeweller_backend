@@ -45,7 +45,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost","Discount" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -1133,5 +1133,72 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(admin.body.total).toBe(3);
     await http().delete(`${posts}/${guide.body.id}`).set(auth()).expect(204);
     await http().get('/store/blog/diwali-gift-guide').set(store()).expect(404);
+  });
+  it('runs coupons and automatic sales per storefront and prices the bag with them', async () => {
+    const store = () => ({ 'X-Storefront-Host': 'fezy.test' });
+    const url = `/admin/storefronts/${storefrontId}/discounts`;
+    const sale = await http()
+      .post(url)
+      .set(auth())
+      .send({ name: 'Ring week', kind: 'AUTOMATIC', type: 'PERCENT', value: 10, scope: 'CATEGORIES', categorySlugs: ['finger-rings'] })
+      .expect(201);
+    expect(sale.body).toMatchObject({ code: null, status: 'active', summary: '10% off on Finger rings' });
+    const coupon = await http()
+      .post(url)
+      .set(auth())
+      .send({ name: 'Shine 20', kind: 'COUPON', code: 'shine20', type: 'PERCENT', value: 20, minOrder: 400 })
+      .expect(201);
+    expect(coupon.body.code).toBe('SHINE20');
+    await http().post(url).set(auth()).send({ name: 'Dup', kind: 'COUPON', code: 'SHINE20', type: 'FIXED', value: 50 }).expect(409);
+    await http().post(url).set(auth()).send({ name: 'No code', kind: 'COUPON', type: 'FIXED', value: 50 }).expect(400);
+    await http().post(url).set(auth()).send({ name: 'Too much', kind: 'AUTOMATIC', type: 'PERCENT', value: 150 }).expect(400);
+    await http()
+      .post(url)
+      .set(auth())
+      .send({ name: 'Hidden', kind: 'COUPON', code: 'STAFF', type: 'FIXED', value: 10, showOnSite: false })
+      .expect(201);
+
+    const offers = await http().get('/store/offers').set(store()).expect(200);
+    expect(offers.body.map((o: { name: string }) => o.name).sort()).toEqual(['Ring week', 'Shine 20']);
+
+    // RG001 sells at 90 (100 less 10%). Five rings: 450, ring week takes 45.
+    const plain = await http()
+      .post('/store/cart/quote')
+      .set(store())
+      .send({ items: [{ sku: 'RG001', quantity: 5 }] })
+      .expect(200);
+    expect(plain.body).toMatchObject({ subtotal: 450, discountTotal: 45, total: 405, coupon: null });
+    expect(plain.body.lines[0]).toMatchObject({ productSku: 'RG001', unitPrice: 90, quantity: 5, discount: 45 });
+    const withCode = await http()
+      .post('/store/cart/quote')
+      .set(store())
+      .send({
+        items: [
+          { sku: 'RG001', quantity: 5 },
+          { sku: 'NOPE', quantity: 1 },
+        ],
+        code: 'shine20',
+      })
+      .expect(200);
+    expect(withCode.body).toMatchObject({ discountTotal: 90, total: 360, missing: ['NOPE'], coupon: { status: 'applied' } });
+    const small = await http()
+      .post('/store/cart/quote')
+      .set(store())
+      .send({ items: [{ sku: 'RG001', quantity: 1 }], code: 'SHINE20' })
+      .expect(200);
+    expect(small.body.coupon).toMatchObject({ status: 'not_eligible', message: 'Add ₹310 more to use this code' });
+
+    // Pausing the sale and editing one field keeps the rest.
+    const paused = await http().patch(`${url}/${sale.body.id}`).set(auth()).send({ isActive: false }).expect(200);
+    expect(paused.body).toMatchObject({ status: 'paused', categorySlugs: ['finger-rings'], value: 10 });
+    await http().patch(`${url}/${coupon.body.id}`).set(auth()).send({ value: 0 }).expect(400);
+    const again = await http()
+      .post('/store/cart/quote')
+      .set(store())
+      .send({ items: [{ sku: 'RG001', quantity: 5 }] })
+      .expect(200);
+    expect(again.body.discountTotal).toBe(0);
+    await http().delete(`${url}/${coupon.body.id}`).set(auth()).expect(204);
+    expect((await http().get(url).set(auth()).expect(200)).body).toHaveLength(2);
   });
 });

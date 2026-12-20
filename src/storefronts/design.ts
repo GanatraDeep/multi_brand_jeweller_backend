@@ -251,6 +251,12 @@ export const sectionSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     ...base,
+    type: z.literal('offers'),
+    title: text(80).optional(),
+    text: text(300).optional(),
+  }),
+  z.object({
+    ...base,
     type: z.literal('posts'),
     title: text(80).optional(),
     /** Only posts with this tag; empty = the latest posts. */
