@@ -84,11 +84,24 @@ export class CategoriesController implements OnModuleInit {
     @Param('id', ParseUUIDPipe) id: string,
     @Body(new ZodPipe(updateSchema)) body: Partial<CategoryInput>,
   ) {
-    const current = await this.prisma.category.findUnique({ where: { id }, select: { name: true } });
+    const current = await this.prisma.category.findUnique({
+      where: { id },
+      include: { attributes: { orderBy: { sortOrder: 'asc' } } },
+    });
     if (!current) throw new NotFoundException();
-    return this.approvals.gate(user, 'category.update', { targetId: id, summary: `Edit category ${current.name}`, payload: body }, () =>
-      this.doUpdate(id, body),
-    );
+    const changes: string[] = [];
+    if (body.name !== undefined && body.name !== current.name) changes.push(`name → ${body.name}`);
+    if (body.skuPrefix !== undefined && body.skuPrefix !== current.skuPrefix) changes.push(`SKU prefix → ${body.skuPrefix}`);
+    if (body.stockByVariant !== undefined && body.stockByVariant !== current.stockByVariant)
+      changes.push(body.stockByVariant ? 'stock per variation' : 'one stock count');
+    if (body.imageUrl !== undefined && body.imageUrl !== current.imageUrl) changes.push('image');
+    if (
+      body.attributes !== undefined &&
+      JSON.stringify(body.attributes.map((a) => [a.name, a.values])) !== JSON.stringify(current.attributes.map((a) => [a.name, a.values]))
+    )
+      changes.push('variations');
+    const summary = `Edit category ${current.name}${changes.length ? `: ${changes.join(', ')}` : ''}`;
+    return this.approvals.gate(user, 'category.update', { targetId: id, summary, payload: body }, () => this.doUpdate(id, body));
   }
 
   /** Deletes categories that have no products. */

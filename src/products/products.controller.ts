@@ -93,9 +93,15 @@ export class ProductsController implements OnModuleInit {
     @Body(new ZodPipe(updateProductSchema)) body: UpdateInput,
   ) {
     const p = await this.products.get(id);
-    return this.approvals.gate(user, 'product.update', { targetId: id, summary: `Edit ${p.name} (${p.sku})`, payload: body }, () =>
-      this.products.update(id, body),
-    );
+    const changes: string[] = [];
+    if (body.name !== undefined && body.name !== p.name) changes.push(`name → ${body.name}`);
+    if (body.status !== undefined && body.status !== p.status) changes.push(`status → ${body.status.toLowerCase()}`);
+    if (body.costPrice !== undefined && Number(body.costPrice) !== Number(p.costPrice)) changes.push(`cost → ₹${body.costPrice}`);
+    if (body.trackStock !== undefined && body.trackStock !== p.trackStock)
+      changes.push(body.trackStock ? 'track stock' : 'stop tracking stock');
+    if (body.description !== undefined && body.description !== p.description) changes.push('description');
+    const summary = `Edit ${p.name} (${p.sku})${changes.length ? `: ${changes.join(', ')}` : ''}`;
+    return this.approvals.gate(user, 'product.update', { targetId: id, summary, payload: body }, () => this.products.update(id, body));
   }
 
   @RequirePermission(PERMISSIONS.productsWrite)

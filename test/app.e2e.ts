@@ -562,7 +562,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const held = await http().patch(`/admin/categories/${categoryId}`).set(clerk).send({ name: 'Finger rings' }).expect(202);
     expect(held.body).toMatchObject({
       approvalRequired: true,
-      request: { action: 'category.update', status: 'PENDING', summary: 'Edit category Rings' },
+      request: { action: 'category.update', status: 'PENDING', summary: 'Edit category Rings: name → Finger rings' },
     });
     const cats = await http().get('/admin/categories').set(auth()).expect(200);
     expect(cats.body.find((c: { id: string }) => c.id === categoryId).name).toBe('Rings');
