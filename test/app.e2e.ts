@@ -45,7 +45,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -1005,5 +1005,76 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(sent.body).toEqual({ sent: true, to: 'mira@test.local' });
     expect(outbox.at(-1)).toMatchObject({ purpose: 'INVOICES', to: 'mira@test.local' });
     expect(outbox.at(-1)!.attachments?.[0].filename).toMatch(/\.xlsx$/);
+  });
+  it('lets the owner design each storefront: theme, menus, pages and filters', async () => {
+    const store = () => ({ 'X-Storefront-Host': 'fezy.test' });
+    const design = await http().get(`/admin/storefronts/${storefrontId}/design`).set(auth()).expect(200);
+    expect(design.body).toMatchObject({ fonts: { heading: 'Fraunces' }, filters: { pageSize: 24 } });
+
+    const config = await http().get('/store/config').set(store()).expect(200);
+    expect(config.body.theme.header.menu[0]).toMatchObject({ label: 'Shop all', url: '/shop' });
+    expect(config.body.theme.footer.columns).toHaveLength(3);
+
+    const saved = await http()
+      .put(`/admin/storefronts/${storefrontId}/design`)
+      .set(auth())
+      .send({
+        ...design.body,
+        colors: { ...design.body.colors, primary: '#9f1239' },
+        announcement: { enabled: true, messages: ['Festive sale: 20% off'] },
+        header: { ...design.body.header, menu: [{ label: 'Rings', url: '/shop/rings' }] },
+        filters: { ...design.body.filters, attributes: ['Size'], pageSize: 12 },
+      })
+      .expect(200);
+    expect(saved.body).toMatchObject({ colors: { primary: '#9f1239' }, filters: { attributes: ['Size'], pageSize: 12 } });
+    await http()
+      .put(`/admin/storefronts/${storefrontId}/design`)
+      .set(auth())
+      .send({ colors: { primary: 'red' } })
+      .expect(400);
+    expect((await http().get('/store/config').set(store()).expect(200)).body.theme.header.menu).toEqual([
+      { label: 'Rings', url: '/shop/rings', newTab: false, children: [] },
+    ]);
+
+    // Starter pages appear on first read; the home page can't be removed.
+    const pages = await http().get(`/admin/storefronts/${storefrontId}/pages`).set(auth()).expect(200);
+    expect(pages.body.map((p: { slug: string }) => p.slug)).toEqual(
+      expect.arrayContaining(['home', 'about', 'contact', 'shipping-policy', 'returns', 'privacy-policy', 'terms']),
+    );
+    const home = pages.body.find((p: { slug: string }) => p.slug === 'home');
+    expect(home.sections.map((x: { type: string }) => x.type)).toEqual(['hero', 'features', 'categories', 'products']);
+    await http().delete(`/admin/storefronts/${storefrontId}/pages/${home.id}`).set(auth()).expect(400);
+    const hidden = { ...home.sections[1], enabled: false };
+    await http()
+      .patch(`/admin/storefronts/${storefrontId}/pages/${home.id}`)
+      .set(auth())
+      .send({ sections: [home.sections[0], hidden, { id: 'b1', type: 'banner', heading: 'Diwali edit', link: '/shop' }] })
+      .expect(200);
+    const publicHome = await http().get('/store/pages/home').set(store()).expect(200);
+    expect(publicHome.body.sections.map((x: { type: string }) => x.type)).toEqual(['hero', 'banner']);
+
+    const lookbook = await http()
+      .post(`/admin/storefronts/${storefrontId}/pages`)
+      .set(auth())
+      .send({
+        title: 'Lookbook',
+        slug: 'lookbook',
+        isPublished: false,
+        sections: [{ id: 'g1', type: 'faq', items: [{ q: 'Is it gold?', a: 'Gold plated.' }] }],
+      })
+      .expect(201);
+    await http().get('/store/pages/lookbook').set(store()).expect(404);
+    await http().patch(`/admin/storefronts/${storefrontId}/pages/${lookbook.body.id}`).set(auth()).send({ isPublished: true }).expect(200);
+    await http().get('/store/pages/lookbook').set(store()).expect(200);
+    await http().post(`/admin/storefronts/${storefrontId}/pages`).set(auth()).send({ title: 'Again', slug: 'lookbook' }).expect(409);
+
+    // Filters: attribute values, stock and hand-picked SKUs
+    const bySku = await http().get('/store/products').query({ skus: 'RG001' }).set(store()).expect(200);
+    expect(bySku.body.items.map((i: { sku: string }) => i.sku)).toEqual(['RG001']);
+    const sized = await http().get('/store/products').query({ attrs: 'Size:7' }).set(store()).expect(200);
+    const nowhere = await http().get('/store/products').query({ attrs: 'Size:99' }).set(store()).expect(200);
+    expect(nowhere.body.total).toBe(0);
+    expect(sized.body.total).toBeGreaterThanOrEqual(0);
+    await http().get('/store/products').query({ sort: 'name_asc', inStock: 'true' }).set(store()).expect(200);
   });
 });

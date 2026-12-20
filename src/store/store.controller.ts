@@ -6,12 +6,39 @@ import { ZodPipe } from '../common/zod.pipe';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorefrontsService } from '../storefronts/storefronts.service';
+import { readDesign } from '../storefronts/design';
+import { ensurePages, starterMenus } from '../storefronts/studio.controller';
 import { pickImages, presentPrice } from './store-presenter';
+
+/** "Colour:Gold|Silver;Size:7" → [["Colour", ["Gold", "Silver"]], ["Size", ["7"]]] */
+function parseAttrs(raw?: string): [string, string[]][] {
+  if (!raw) return [];
+  return raw
+    .split(';')
+    .map((part) => {
+      const i = part.indexOf(':');
+      return [
+        part.slice(0, i).trim(),
+        part
+          .slice(i + 1)
+          .split('|')
+          .map((v) => v.trim())
+          .filter(Boolean),
+      ] as [string, string[]];
+    })
+    .filter(([name, values]) => name && values.length)
+    .slice(0, 10);
+}
 
 const productsQuery = z.object({
   category: z.string().optional(),
   search: z.string().optional(),
-  sort: z.enum(['newest', 'price_asc', 'price_desc']).default('newest'),
+  sort: z.enum(['newest', 'price_asc', 'price_desc', 'name_asc']).default('newest'),
+  /** Attribute filters as "Colour:Gold|Silver;Size:7". */
+  attrs: z.string().max(500).optional(),
+  inStock: z.coerce.boolean().optional(),
+  /** Comma-separated SKUs, for hand-picked product sections. */
+  skus: z.string().max(3000).optional(),
   minPrice: z.coerce.number().optional(),
   maxPrice: z.coerce.number().optional(),
   page: z.coerce.number().int().min(1).default(1),
@@ -56,6 +83,12 @@ export class StoreController {
   async config(@Headers() h: StoreHeaders) {
     const sf = await this.storefront(h);
     const settings = (sf.settings ?? {}) as Record<string, unknown>;
+    const categories = await this.prisma.category.findMany({
+      where: { isActive: true, products: { some: { status: 'ACTIVE', storefronts: { some: { storefrontId: sf.id, isVisible: true } } } } },
+      select: { name: true, slug: true },
+      orderBy: { name: 'asc' },
+    });
+    const design = starterMenus(readDesign(sf.theme), categories);
     return {
       id: sf.id,
       name: sf.name,
@@ -63,9 +96,20 @@ export class StoreController {
       businessModel: sf.businessModel,
       priceDisplay: sf.priceDisplay,
       defaultMoq: sf.defaultMoq,
-      theme: sf.theme,
+      theme: design,
       settings: (settings.public ?? {}) as Record<string, unknown>,
     };
+  }
+
+  /** A published page: "home" or a custom page such as "about". */
+  @Get('pages/:slug')
+  async page(@Headers() h: StoreHeaders, @Param('slug') slug: string) {
+    const sf = await this.storefront(h);
+    await ensurePages(this.prisma, sf.id);
+    const page = await this.prisma.storePage.findFirst({ where: { storefrontId: sf.id, slug, isPublished: true } });
+    if (!page) throw new NotFoundException();
+    const sections = (Array.isArray(page.sections) ? page.sections : []) as { enabled?: boolean }[];
+    return { slug: page.slug, title: page.title, seo: page.seo, sections: sections.filter((s) => s.enabled !== false) };
   }
 
   @Get('categories')
@@ -87,6 +131,16 @@ export class StoreController {
   @Get('products')
   async products(@Headers() h: StoreHeaders, @Query(new ZodPipe(productsQuery)) q: z.infer<typeof productsQuery>) {
     const sf = await this.storefront(h);
+    const skus = q.skus
+      ?.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const attrFilters: Prisma.ProductWhereInput[] = parseAttrs(q.attrs).map(([name, values]) => ({
+      OR: [
+        ...values.map((v) => ({ variants: { some: { isActive: true, attributes: { path: [name], equals: v } } } })),
+        ...values.map((v) => ({ options: { path: [name], array_contains: [v] } })),
+      ],
+    }));
     const where: Prisma.StorefrontProductWhereInput = {
       storefrontId: sf.id,
       isVisible: true,
@@ -95,10 +149,21 @@ export class StoreController {
         status: 'ACTIVE',
         category: q.category ? { slug: q.category } : undefined,
         ...(q.search ? { name: { contains: q.search, mode: 'insensitive' } } : {}),
+        ...(skus?.length ? { sku: { in: skus } } : {}),
+        AND: [
+          ...attrFilters,
+          ...(q.inStock ? [{ OR: [{ trackStock: false }, { variants: { some: { isActive: true, stockQuantity: { gt: 0 } } } }] }] : []),
+        ],
       },
     };
     const orderBy: Prisma.StorefrontProductOrderByWithRelationInput =
-      q.sort === 'price_asc' ? { price: 'asc' } : q.sort === 'price_desc' ? { price: 'desc' } : { product: { createdAt: 'desc' } };
+      q.sort === 'price_asc'
+        ? { price: 'asc' }
+        : q.sort === 'price_desc'
+          ? { price: 'desc' }
+          : q.sort === 'name_asc'
+            ? { product: { name: 'asc' } }
+            : { product: { createdAt: 'desc' } };
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.storefrontProduct.findMany({ where, orderBy, include: listingInclude, ...paginate(q.page, q.pageSize) }),
       this.prisma.storefrontProduct.count({ where }),

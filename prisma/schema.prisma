@@ -88,6 +88,7 @@ model Storefront {
   products        StorefrontProduct[]
   customers       Customer[]
   sales           Sale[]
+  pages           StorePage[]
 
   @@index([companyId])
 }
@@ -797,4 +798,21 @@ model OneTimeCode {
   createdAt DateTime           @default(now())
 
   @@index([userId, purpose, createdAt])
+}
+
+/// A page on a brand's website: the home page (slug "home") or a custom page such as About or a policy.
+model StorePage {
+  id           String     @id @default(uuid()) @db.Uuid
+  storefrontId String     @db.Uuid
+  storefront   Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  slug         String
+  title        String
+  /// Ordered blocks (hero, banner, products, text…), see storefronts/design.ts.
+  sections     Json       @default("[]")
+  seo          Json       @default("{}")
+  isPublished  Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([storefrontId, slug])
 }
