@@ -4,7 +4,7 @@ import { formatSku, variantSku } from '../catalog/sku';
 import type { Prisma } from '../generated/prisma/client';
 import { InventoryService } from '../inventory/inventory.service';
 import { PrismaService } from '../prisma/prisma.service';
-import type { BulkProductsInput, ListingInput, ProductInput } from './products.schemas';
+import type { BulkProductsInput, ListingInput, ProductInput, ProductSheetEdit } from './products.schemas';
 
 const productInclude = {
   category: { select: { id: true, name: true, skuPrefix: true } },
@@ -191,6 +191,36 @@ export class ProductsService {
       }
     });
     return this.get(productId);
+  }
+
+  /** Applies one row of the bulk-update sheet in a single transaction. */
+  async applySheetEdit(edit: ProductSheetEdit) {
+    const { productId } = edit;
+    if (edit.images) await this.setImages(productId, edit.images);
+    await this.prisma.$transaction(async (tx) => {
+      if (edit.data && Object.keys(edit.data).length) await tx.product.update({ where: { id: productId }, data: edit.data });
+      for (const l of edit.listings ?? []) {
+        const where = { storefrontId_productId: { storefrontId: l.storefrontId, productId } };
+        if (l.remove) {
+          await tx.storefrontProduct.deleteMany({ where: { storefrontId: l.storefrontId, productId } });
+          continue;
+        }
+        const set = l.set ?? {};
+        const current = await tx.storefrontProduct.findUnique({ where });
+        if (current) await tx.storefrontProduct.update({ where, data: set });
+        else if (set.price !== undefined)
+          await tx.storefrontProduct.create({
+            data: {
+              productId,
+              storefrontId: l.storefrontId,
+              price: set.price,
+              discountPercent: set.discountPercent ?? 0,
+              moq: set.moq ?? null,
+              isVisible: set.isVisible ?? true,
+            },
+          });
+      }
+    });
   }
 
   /** Creates or replaces this product's listing on one storefront (price, discount, MOQ, images). */

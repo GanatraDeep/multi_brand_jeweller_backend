@@ -10,6 +10,7 @@ import {
   listingSchema,
   ListingInput,
   ProductInput,
+  type ProductSheetEdit,
   productQuerySchema,
   productSchema,
   updateProductSchema,
@@ -44,7 +45,13 @@ export class ProductsController implements OnModuleInit {
       if (!bulk) return this.products.create(p as ProductInput, approver.id);
       for (const input of bulk) await this.products.create(input);
     });
-    this.approvals.register('product.update', (p, id) => {
+    this.approvals.register('product.update', async (p, id) => {
+      // Bulk update from Excel: every row's changes, applied in order.
+      const edits = (p as { sheetEdits?: ProductSheetEdit[] }).sheetEdits;
+      if (edits) {
+        for (const edit of edits) await this.products.applySheetEdit(edit);
+        return;
+      }
       const bulk = (p as { bulk?: BulkProductsInput }).bulk;
       return bulk ? this.products.bulk(bulk) : this.products.update(id!, p as UpdateInput);
     });

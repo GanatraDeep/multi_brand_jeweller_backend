@@ -1405,4 +1405,74 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const sales = await http().get('/admin/sales').set(auth()).query({ companyId, search: cod.body.order.number }).expect(200);
     expect(sales.body.items[0]).toMatchObject({ source: 'WEBSITE', createdById: null });
   });
+
+  it('exports products to Excel and bulk-updates them from the edited sheet', async () => {
+    const exported = await http()
+      .get('/admin/import/products/export')
+      .set(auth())
+      .buffer(true)
+      .parse((r, cb) => {
+        const chunks: Buffer[] = [];
+        r.on('data', (c: Buffer) => chunks.push(c));
+        r.on('end', () => cb(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+    const sheet = await readSheet(exported.body as Buffer);
+    const head = sheet[0] as string[];
+    expect(head).toEqual(expect.arrayContaining(['SKU *', 'Name', 'Fezy Fashion price', 'Fezy Fashion visible']));
+    const col = (h: string) => head.indexOf(h);
+    const rg3 = sheet.find((r) => r[0] === 'RG003')!;
+    expect(rg3[col('Fezy Fashion price')]).toBe(900);
+
+    // Re-uploading the export unchanged changes nothing.
+    const same = await http()
+      .post('/admin/import/products/update/preview')
+      .set(auth())
+      .attach('file', exported.body, 'export.xlsx')
+      .expect(201);
+    expect(same.body).toMatchObject({ changed: 0, invalid: 0, columnsMissing: [] });
+
+    const csv = [
+      'SKU,Name,Status,Fezy Fashion price,Fezy Fashion discount %,Fezy Fashion MOQ,Fezy Fashion visible',
+      'rg003,Ruby ring classic,DRAFT,950,10,0,No',
+      'RG004,,,800,,,',
+      'RG003-01,,,,,,',
+      'RG004,,,,5,,',
+    ].join('\n');
+    const preview = await http()
+      .post('/admin/import/products/update/preview')
+      .set(auth())
+      .attach('file', Buffer.from(csv), 'u.csv')
+      .expect(201);
+    expect(preview.body).toMatchObject({ total: 4, changed: 2, invalid: 2 });
+    expect(preview.body.rows[0].changes).toEqual([
+      'Name → Ruby ring classic',
+      'Status active → draft',
+      'Fezy Fashion: price ₹900 → ₹950, discount 10%, MOQ cleared, hidden',
+    ]);
+    expect(preview.body.rows[1].changes).toEqual(['Fezy Fashion: listed at ₹800']);
+    expect(preview.body.rows[2].errors[0]).toContain('use the product SKU');
+    expect(preview.body.rows[3].errors[0]).toContain('more than once');
+
+    const started = await http().post('/admin/import/products/update').set(auth()).attach('file', Buffer.from(csv), 'u.csv').expect(201);
+    expect(started.body).toMatchObject({ kind: 'update', status: 'running' });
+    let job = started.body;
+    for (let i = 0; i < 50 && job.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      job = (await http().get(`/admin/import/jobs/${job.id}`).set(auth()).expect(200)).body;
+    }
+    expect(job.result).toMatchObject({ failed: [], skipped: 2 });
+    expect(job.result.updated.map((u: { sku: string }) => u.sku)).toEqual(['RG003', 'RG004']);
+    const ruby = await http().get(`/admin/products/${job.result.updated[0].id}`).set(auth()).expect(200);
+    expect(ruby.body).toMatchObject({ name: 'Ruby ring classic', status: 'DRAFT' });
+    expect(ruby.body.storefronts[0]).toMatchObject({ price: '950', discountPercent: '10', moq: null, isVisible: false });
+    const pearl = await http().get(`/admin/products/${job.result.updated[1].id}`).set(auth()).expect(200);
+    expect(pearl.body.storefronts[0]).toMatchObject({ price: '800', isVisible: true });
+    const off = await http()
+      .post('/admin/import/products/update/preview')
+      .set(auth())
+      .attach('file', Buffer.from('SKU,Fezy Fashion price\nRG004,off\n'), 'off.csv')
+      .expect(201);
+    expect(off.body.rows[0].changes).toEqual(['Off Fezy Fashion']);
+  });
 });

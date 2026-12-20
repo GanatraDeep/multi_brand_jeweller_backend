@@ -7,12 +7,13 @@ import {
   Post,
   Query,
   Req,
+  Res,
   StreamableFile,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { AllowCentral, type AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
@@ -25,6 +26,10 @@ type Upload = { buffer: Buffer; originalname?: string } | undefined;
 const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const fileInterceptor = FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_BYTES } });
 const importQuery = z.object({ downloadImages: z.enum(['true', 'false']).default('true') });
+const exportQuery = z.object({
+  categoryId: z.uuid().optional(),
+  status: z.enum(['ACTIVE', 'DRAFT', 'ARCHIVED']).optional(),
+});
 const productImportQuery = importQuery.extend({ skipExisting: z.enum(['true', 'false']).default('true') });
 
 function need(file: Upload) {
@@ -67,6 +72,43 @@ export class ImportsController {
     return this.imports.startProductImport(f.buffer, f.originalname, {
       downloadImages: q.downloadImages === 'true',
       skipExisting: q.skipExisting === 'true',
+      baseUrl: baseUrl(req),
+      user,
+    });
+  }
+
+  /** Current products as Excel, to edit and upload to products/update. */
+  @RequirePermission(PERMISSIONS.productsRead)
+  @Get('products/export')
+  async exportProducts(@Query(new ZodPipe(exportQuery)) q: z.infer<typeof exportQuery>, @Res({ passthrough: true }) res: Response) {
+    const date = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', XLSX);
+    res.setHeader('Content-Disposition', `attachment; filename="ratnakosh-products-${date}.xlsx"`);
+    return new StreamableFile(await this.imports.productExport(q));
+  }
+
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Post('products/update/preview')
+  @UseInterceptors(fileInterceptor)
+  async previewProductUpdates(@UploadedFile() file: Upload) {
+    const f = need(file);
+    const p = await this.imports.previewProductUpdates(f.buffer, f.originalname);
+    return { ...p, rows: p.rows.map(({ edit: _e, ...r }) => r) };
+  }
+
+  /** Applies the edited sheet in the background; follow it at jobs/:id. */
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Post('products/update')
+  @UseInterceptors(fileInterceptor)
+  updateProducts(
+    @UploadedFile() file: Upload,
+    @Query(new ZodPipe(importQuery)) q: z.infer<typeof importQuery>,
+    @Req() req: Request,
+    @CurrentUser() user: AuthUser,
+  ) {
+    const f = need(file);
+    return this.imports.startProductUpdate(f.buffer, f.originalname, {
+      downloadImages: q.downloadImages === 'true',
       baseUrl: baseUrl(req),
       user,
     });

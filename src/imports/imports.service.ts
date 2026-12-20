@@ -6,7 +6,7 @@ import { type CategoryWrite, writeCategories } from '../catalog/category-writes'
 import type { AuthUser } from '../common/decorators';
 import { MediaService } from '../media/media.service';
 import { PrismaService } from '../prisma/prisma.service';
-import type { ProductInput } from '../products/products.schemas';
+import type { ProductInput, ProductSheetEdit } from '../products/products.schemas';
 import { ProductsService } from '../products/products.service';
 import { headerKey, list, num, readTable, text, yesNo } from './sheet';
 
@@ -41,8 +41,30 @@ export interface ProductImportResult {
   columnsMissing: string[];
 }
 
+export interface ProductUpdateRow {
+  row: number;
+  sku?: string;
+  productId?: string;
+  name?: string;
+  /** Human-readable changes, e.g. "Yamiluxe price ₹799 → ₹899". Empty means the row changes nothing. */
+  changes: string[];
+  errors: string[];
+  warnings: string[];
+  edit?: ProductSheetEdit;
+}
+
+export interface ProductUpdateResult {
+  updated: { row: number; id: string; sku: string; name: string; changes: number; warnings: string[] }[];
+  failed: { row: number; sku?: string; error: string }[];
+  unchanged: number;
+  skipped: number;
+  sentForApproval?: number;
+  columnsMissing: string[];
+}
+
 export interface ImportJob {
   id: string;
+  kind: 'create' | 'update';
   userId: string;
   filename?: string;
   status: 'running' | 'done' | 'failed';
@@ -55,8 +77,12 @@ export interface ImportJob {
   startedAt: string;
   finishedAt?: string;
   error?: string;
-  result?: ProductImportResult;
+  result?: ProductImportResult | ProductUpdateResult;
 }
+
+const sameText = (a: string | null | undefined, b: string | null | undefined) =>
+  (a ?? '').replace(/\r\n/g, '\n').trim() === (b ?? '').replace(/\r\n/g, '\n').trim();
+const inr = (n: number) => `₹${n.toLocaleString('en-IN')}`;
 
 /** Runs at most `limit` tasks at a time. */
 function limiter(limit: number) {
@@ -309,14 +335,25 @@ export class ImportsService {
     opts: { downloadImages: boolean; skipExisting: boolean; baseUrl: string; user: AuthUser },
   ) {
     const preview = await this.previewProducts(buffer, filename);
+    return this.launch('create', preview.total, filename, opts.user, (job) => this.runProductImport(job, preview, filename, opts));
+  }
+
+  private launch(
+    kind: ImportJob['kind'],
+    total: number,
+    filename: string | undefined,
+    user: AuthUser,
+    run: (job: ImportJob) => Promise<ImportJob['result']>,
+  ) {
     const now = Date.now();
     for (const [id, j] of this.jobs) if (j.finishedAt && now - Date.parse(j.finishedAt) > KEEP_JOBS_MS) this.jobs.delete(id);
     const job: ImportJob = {
       id: randomUUID(),
-      userId: opts.user.id,
+      kind,
+      userId: user.id,
       filename,
       status: 'running',
-      total: preview.total,
+      total,
       processed: 0,
       createdCount: 0,
       failedCount: 0,
@@ -325,7 +362,7 @@ export class ImportsService {
       startedAt: new Date().toISOString(),
     };
     this.jobs.set(job.id, job);
-    this.runProductImport(job, preview, filename, opts)
+    run(job)
       .then((result) => {
         job.result = result;
         job.status = 'done';
@@ -333,7 +370,7 @@ export class ImportsService {
       .catch((e: Error) => {
         job.status = 'failed';
         job.error = e.message;
-        this.log.error(`Product import ${job.id} failed: ${e.stack ?? e.message}`);
+        this.log.error(`Product ${kind} ${job.id} failed: ${e.stack ?? e.message}`);
       })
       .finally(() => {
         job.finishedAt = new Date().toISOString();
@@ -360,6 +397,31 @@ export class ImportsService {
     return job;
   }
 
+  /** Starts each download at once; the limiter keeps a few running at a time, and the same link is fetched once. */
+  private downloader(job: ImportJob, baseUrl: string) {
+    const limit = limiter(IMAGE_CONCURRENCY);
+    const byUrl = new Map<string, Promise<string>>();
+    return (url: string) => {
+      let p = byUrl.get(url);
+      if (!p) {
+        job.imagesTotal++;
+        p = limit(() => this.media.importUrl(url, baseUrl)).then(
+          (img) => {
+            job.imagesDone++;
+            return img.url;
+          },
+          (e: Error) => {
+            job.imagesDone++;
+            throw e;
+          },
+        );
+        p.catch(() => undefined);
+        byUrl.set(url, p);
+      }
+      return p;
+    };
+  }
+
   /** Creates every valid row in sheet order; images download a few at a time ahead of the rows that need them. */
   private async runProductImport(
     job: ImportJob,
@@ -379,28 +441,7 @@ export class ImportsService {
     const toHold: ProductInput[] = [];
     const rows = preview.inputs.map((r) => ({ ...r, skip: !r.input || (opts.skipExisting && r.exists) }));
 
-    // Start every download now; the limiter keeps a few running at a time, and the same link is fetched once.
-    const limit = limiter(IMAGE_CONCURRENCY);
-    const byUrl = new Map<string, Promise<string>>();
-    const download = (url: string) => {
-      let p = byUrl.get(url);
-      if (!p) {
-        job.imagesTotal++;
-        p = limit(() => this.media.importUrl(url, opts.baseUrl)).then(
-          (img) => {
-            job.imagesDone++;
-            return img.url;
-          },
-          (e: Error) => {
-            job.imagesDone++;
-            throw e;
-          },
-        );
-        p.catch(() => undefined);
-        byUrl.set(url, p);
-      }
-      return p;
-    };
+    const download = this.downloader(job, opts.baseUrl);
     const images = rows.map((r) =>
       !r.skip && opts.downloadImages && r.input?.images.length ? r.input.images.map((img) => ({ img, url: download(img.url) })) : undefined,
     );
@@ -458,6 +499,341 @@ export class ImportsService {
       }
     }
     return { created, failed, skipped, existing, sentForApproval, columnsMissing: [] };
+  }
+
+  /** Every product (or one category's) as an Excel sheet to edit and upload again; rows are matched by SKU. */
+  async productExport(q: { categoryId?: string; status?: 'ACTIVE' | 'DRAFT' | 'ARCHIVED' }) {
+    const [products, storefronts] = await Promise.all([
+      this.prisma.product.findMany({
+        where: { categoryId: q.categoryId, status: q.status },
+        orderBy: { sku: 'asc' },
+        include: {
+          category: { select: { name: true } },
+          images: { orderBy: { sortOrder: 'asc' }, select: { url: true } },
+          storefronts: true,
+        },
+      }),
+      this.storefronts(),
+    ]);
+    const head = ['SKU *', 'Name', 'Category', 'Description', 'Status', 'Cost price', 'Track stock', 'Image links'];
+    const sfHead = storefronts.flatMap((s) => [`${s.name} price`, `${s.name} discount %`, `${s.name} MOQ`, `${s.name} visible`]);
+    const rows: Row[] = products.map((p) => {
+      const bySf = new Map(p.storefronts.map((l) => [l.storefrontId, l]));
+      return [
+        p.sku,
+        p.name,
+        p.category.name,
+        p.description,
+        p.status,
+        Number(p.costPrice),
+        p.trackStock ? 'Yes' : 'No',
+        p.images.map((i) => i.url).join(', ') || null,
+        ...storefronts.flatMap((s) => {
+          const l = bySf.get(s.id);
+          return l ? [Number(l.price), Number(l.discountPercent) || null, l.moq, l.isVisible ? 'Yes' : 'No'] : [null, null, null, null];
+        }),
+      ];
+    });
+    const help: Row[] = [
+      [bold('Column'), bold('How to update')],
+      ['SKU *', 'Finds the product. Do not change it. Rows are matched by the product SKU, e.g. RG012.'],
+      [
+        'Any column',
+        'Change the cells you want. An empty cell leaves that field as it is. Delete a whole column to leave it alone for every product.',
+      ],
+      ['Category', 'Category name or SKU prefix. The SKU stays the same when the category changes.'],
+      ['Status', 'ACTIVE, DRAFT or ARCHIVED.'],
+      ['Track stock', 'Yes or No.'],
+      [
+        'Image links',
+        'The full list of images, in order, separated by commas. Links already on the product are kept; new links are downloaded and stored as WebP; links you remove are taken off the product.',
+      ],
+      [
+        '<Storefront> price',
+        'Selling price there. A price on a storefront the product is not on yet adds it. Write "off" to take the product off that storefront.',
+      ],
+      ['<Storefront> discount %', '0 to 100.'],
+      ['<Storefront> MOQ', 'Minimum order quantity. 0 clears it, so the storefront default applies.'],
+      ['<Storefront> visible', 'Yes or No: hide it on that storefront without removing its price.'],
+    ];
+    return writeXlsxFile([
+      {
+        sheet: 'Products',
+        data: [[...head, ...sfHead].map(bold), ...rows],
+        columns: [...head, ...sfHead].map((h) => ({ width: h === 'Description' ? 40 : h === 'Name' ? 32 : Math.max(12, h.length + 3) })),
+        stickyRowsCount: 1,
+      },
+      { sheet: 'Help', data: help, columns: [{ width: 24 }, { width: 110 }] },
+    ]).toBuffer();
+  }
+
+  /** Compares each row with the product it names and lists what would change; nothing is saved. */
+  async previewProductUpdates(buffer: Buffer, filename?: string) {
+    const { headers, rows } = await readTable(buffer, filename);
+    const keys = new Set(headers.map(headerKey));
+    const columnsMissing = keys.has('sku') ? [] : ['SKU'];
+    const skus = [...new Set(rows.map((r) => text(r.cells.sku)?.toUpperCase()).filter((s): s is string => !!s))];
+    const [products, categories, storefronts] = await Promise.all([
+      this.prisma.product.findMany({
+        where: { sku: { in: skus, mode: 'insensitive' } },
+        include: {
+          category: { select: { id: true, name: true } },
+          images: { orderBy: { sortOrder: 'asc' }, select: { url: true, alt: true } },
+          storefronts: true,
+        },
+      }),
+      this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } }),
+      this.storefronts(),
+    ]);
+    const bySku = new Map(products.map((p) => [p.sku.toUpperCase(), p]));
+    const catBy = new Map<string, (typeof categories)[number]>();
+    for (const c of categories) {
+      catBy.set(c.name.toLowerCase(), c);
+      catBy.set(c.skuPrefix.toLowerCase(), c);
+    }
+    const sfCols = storefronts.map((s) => {
+      const names = [headerKey(s.name), headerKey(s.slug)];
+      const find = (suffix: string) => names.map((n) => n + suffix).find((k) => keys.has(k));
+      return { s, price: find('price'), discount: find('discount%') ?? find('discount'), moq: find('moq'), visible: find('visible') };
+    });
+    const seen = new Set<string>();
+
+    const out: ProductUpdateRow[] = rows.map(({ row, cells }) => {
+      const errors: string[] = [];
+      const warnings: string[] = [];
+      const changes: string[] = [];
+      const sku = text(cells.sku)?.toUpperCase();
+      const p = sku ? bySku.get(sku) : undefined;
+      if (!sku) errors.push('SKU is missing');
+      else if (!p) errors.push(`No product with SKU ${sku}${sku.includes('-') ? '; use the product SKU without the -01 part' : ''}`);
+      else if (seen.has(sku)) errors.push(`${sku} appears more than once in this file`);
+      if (sku) seen.add(sku);
+      if (!p) return { row, sku, changes, errors, warnings };
+
+      const data: NonNullable<ProductSheetEdit['data']> = {};
+      const name = text(cells.name);
+      if (name && name !== p.name) {
+        data.name = name;
+        changes.push(`Name → ${name}`);
+      }
+      const desc = text(cells.description);
+      if (desc && !sameText(desc, p.description)) {
+        data.description = desc;
+        changes.push('Description');
+      }
+      const catText = text(cells.category);
+      if (catText) {
+        const c = catBy.get(catText.toLowerCase());
+        if (!c) errors.push(`No category called "${catText}"`);
+        else if (c.id !== p.categoryId) {
+          data.categoryId = c.id;
+          changes.push(`Category ${p.category.name} → ${c.name}`);
+        }
+      }
+      const statusText = text(cells.status)?.toUpperCase();
+      if (statusText) {
+        const status = STATUSES.find((st) => st === statusText);
+        if (!status) errors.push('Status must be ACTIVE, DRAFT or ARCHIVED');
+        else if (status !== p.status) {
+          data.status = status;
+          changes.push(`Status ${p.status.toLowerCase()} → ${status.toLowerCase()}`);
+        }
+      }
+      const cost = num(cells.costprice ?? cells.cost, 'Cost price', errors, { min: 0 });
+      if (cost !== undefined && cost !== Number(p.costPrice)) {
+        data.costPrice = cost;
+        changes.push(`Cost ${inr(Number(p.costPrice))} → ${inr(cost)}`);
+      }
+      if (text(cells.trackstock) !== undefined) {
+        const track = yesNo(cells.trackstock, 'Track stock', errors, p.trackStock);
+        if (track !== p.trackStock) {
+          data.trackStock = track;
+          changes.push(track ? 'Track stock' : 'Stop tracking stock');
+        }
+      }
+
+      let images: ProductSheetEdit['images'];
+      const links = list(cells.imagelinks ?? cells.images ?? cells.imageurls);
+      if (links.length) {
+        const bad = links.filter((u) => !URL_RE.test(u));
+        if (bad.length) errors.push(`Not a web link: ${bad[0]}`);
+        else if (links.length > 20) errors.push('At most 20 image links per product');
+        else if (links.join('\n') !== p.images.map((i) => i.url).join('\n')) {
+          images = links.map((url) => ({ url, alt: p.images.find((i) => i.url === url)?.alt ?? p.name }));
+          const current = new Set(p.images.map((i) => i.url));
+          const added = links.filter((u) => !current.has(u)).length;
+          const removed = p.images.filter((i) => !links.includes(i.url)).length;
+          changes.push(
+            added || removed
+              ? `Images: ${[added && `${added} new`, removed && `${removed} removed`].filter(Boolean).join(', ')}`
+              : 'Images reordered',
+          );
+        }
+      }
+
+      const listings: NonNullable<ProductSheetEdit['listings']> = [];
+      const bySf = new Map(p.storefronts.map((l) => [l.storefrontId, l]));
+      for (const c of sfCols) {
+        const cur = bySf.get(c.s.id);
+        const priceText = c.price ? text(cells[c.price]) : undefined;
+        if (priceText && /^(off|remove|-)$/i.test(priceText)) {
+          if (cur) {
+            listings.push({ storefrontId: c.s.id, remove: true });
+            changes.push(`Off ${c.s.name}`);
+          }
+          continue;
+        }
+        const set: { price?: number; discountPercent?: number; moq?: number | null; isVisible?: boolean } = {};
+        const price = c.price ? num(cells[c.price], `${c.s.name} price`, errors, { min: 0 }) : undefined;
+        const discount = c.discount ? num(cells[c.discount], `${c.s.name} discount`, errors, { min: 0, max: 100 }) : undefined;
+        const moq = c.moq ? num(cells[c.moq], `${c.s.name} MOQ`, errors, { min: 0, int: true }) : undefined;
+        const visible =
+          c.visible && text(cells[c.visible]) !== undefined ? yesNo(cells[c.visible], `${c.s.name} visible`, errors, true) : undefined;
+        const label: string[] = [];
+        if (price !== undefined && (!cur || price !== Number(cur.price))) {
+          set.price = price;
+          label.push(cur ? `price ${inr(Number(cur.price))} → ${inr(price)}` : `listed at ${inr(price)}`);
+        }
+        if (discount !== undefined && discount !== Number(cur?.discountPercent ?? 0)) {
+          set.discountPercent = discount;
+          label.push(`discount ${discount}%`);
+        }
+        if (moq !== undefined && (moq || null) !== (cur?.moq ?? null)) {
+          set.moq = moq || null;
+          label.push(moq ? `MOQ ${moq}` : 'MOQ cleared');
+        }
+        if (visible !== undefined && visible !== (cur?.isVisible ?? true)) {
+          set.isVisible = visible;
+          label.push(visible ? 'shown' : 'hidden');
+        }
+        if (!label.length) continue;
+        if (!cur && set.price === undefined) {
+          errors.push(`Give a ${c.s.name} price to put it on ${c.s.name}`);
+          continue;
+        }
+        listings.push({ storefrontId: c.s.id, set });
+        changes.push(`${c.s.name}: ${label.join(', ')}`);
+      }
+
+      const edit: ProductSheetEdit = { productId: p.id };
+      if (Object.keys(data).length) edit.data = data;
+      if (images) edit.images = images;
+      if (listings.length) edit.listings = listings;
+      return {
+        row,
+        sku: p.sku,
+        productId: p.id,
+        name: data.name ?? p.name,
+        changes,
+        errors,
+        warnings,
+        edit: errors.length ? undefined : edit,
+      };
+    });
+    const valid = out.filter((r) => !r.errors.length);
+    return {
+      columnsMissing,
+      storefrontColumns: sfCols.filter((c) => c.price || c.discount || c.moq || c.visible).map((c) => c.s.name),
+      total: out.length,
+      changed: valid.filter((r) => r.changes.length).length,
+      unchanged: valid.filter((r) => !r.changes.length).length,
+      invalid: out.length - valid.length,
+      rows: out,
+    };
+  }
+
+  /** Applies the bulk-update sheet in the background; follow it with job(). */
+  async startProductUpdate(
+    buffer: Buffer,
+    filename: string | undefined,
+    opts: { downloadImages: boolean; baseUrl: string; user: AuthUser },
+  ) {
+    const preview = await this.previewProductUpdates(buffer, filename);
+    return this.launch('update', preview.total, filename, opts.user, (job) => this.runProductUpdate(job, preview, filename, opts));
+  }
+
+  private async runProductUpdate(
+    job: ImportJob,
+    preview: Awaited<ReturnType<ImportsService['previewProductUpdates']>>,
+    filename: string | undefined,
+    opts: { downloadImages: boolean; baseUrl: string; user: AuthUser },
+  ): Promise<ProductUpdateResult> {
+    const empty = {
+      updated: [],
+      failed: [],
+      unchanged: preview.unchanged,
+      skipped: preview.invalid,
+      columnsMissing: preview.columnsMissing,
+    };
+    if (preview.columnsMissing.length) {
+      job.processed = job.total;
+      return empty;
+    }
+    const held =
+      (await this.approvals.needsApproval(opts.user, 'product.update')) ||
+      (await this.approvals.needsApproval(opts.user, 'product.prices'));
+    const result: ProductUpdateResult = { ...empty, updated: [], failed: [] };
+    const toHold: ProductSheetEdit[] = [];
+    const download = this.downloader(job, opts.baseUrl);
+    const ours = `${opts.baseUrl.replace(/\/$/, '')}/media/`;
+    const pending = preview.rows.map((r) =>
+      opts.downloadImages && r.edit?.images && r.changes.length
+        ? r.edit.images.map((img) => ({ img, url: img.url.startsWith(ours) ? Promise.resolve(img.url) : download(img.url) }))
+        : undefined,
+    );
+    for (const [i, r] of preview.rows.entries()) {
+      try {
+        const edit = r.edit;
+        if (!edit || !r.changes.length) continue;
+        const warnings: string[] = [];
+        const imgs = pending[i];
+        if (imgs && edit.images) {
+          const current = new Set(
+            (await this.prisma.productImage.findMany({ where: { productId: edit.productId }, select: { url: true } })).map((x) => x.url),
+          );
+          edit.images = await Promise.all(
+            imgs.map(async ({ img, url }) => {
+              // A link already on the product keeps its record instead of being downloaded again.
+              if (current.has(img.url)) return img;
+              try {
+                return { ...img, url: await url };
+              } catch (e) {
+                warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
+                return img;
+              }
+            }),
+          );
+        }
+        if (held) {
+          toHold.push(edit);
+          continue;
+        }
+        try {
+          await this.products.applySheetEdit(edit);
+          result.updated.push({ row: r.row, id: edit.productId, sku: r.sku!, name: r.name!, changes: r.changes.length, warnings });
+          job.createdCount++;
+        } catch (e) {
+          result.failed.push({ row: r.row, sku: r.sku, error: (e as Error).message });
+          job.failedCount++;
+        }
+      } finally {
+        job.processed++;
+      }
+    }
+    if (held && toHold.length) {
+      try {
+        await this.approvals.gate(
+          opts.user,
+          'product.update',
+          { summary: `Update ${toHold.length} products from ${filename ?? 'a sheet'}`, payload: { sheetEdits: toHold } },
+          async () => undefined,
+        );
+      } catch (e) {
+        if (!(e instanceof ApprovalRequiredException)) throw e;
+        result.sentForApproval = toHold.length;
+      }
+    }
+    return result;
   }
 
   async categoryTemplate() {

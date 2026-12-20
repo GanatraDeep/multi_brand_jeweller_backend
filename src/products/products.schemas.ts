@@ -55,3 +55,23 @@ export const productQuerySchema = z.object({
 
 export type ProductInput = z.infer<typeof productSchema>;
 export type ListingInput = z.infer<typeof listingSchema>;
+
+/** One product's changes from the bulk-update sheet; fields left out stay as they are. */
+export interface ProductSheetEdit {
+  productId: string;
+  data?: {
+    name?: string;
+    description?: string | null;
+    categoryId?: string;
+    status?: 'ACTIVE' | 'DRAFT' | 'ARCHIVED';
+    costPrice?: number;
+    trackStock?: boolean;
+  };
+  /** The full image list in order, when it changed. */
+  images?: { url: string; alt?: string }[];
+  listings?: {
+    storefrontId: string;
+    remove?: boolean;
+    set?: { price?: number; discountPercent?: number; moq?: number | null; isVisible?: boolean };
+  }[];
+}
