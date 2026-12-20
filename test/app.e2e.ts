@@ -360,13 +360,38 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       warnings: ['No storefront price, so it will not show on any storefront'],
     });
 
-    const done = await http()
+    const started = await http()
       .post('/admin/import/products')
       .query({ downloadImages: 'false' })
       .set(auth())
       .attach('file', file, 'products.xlsx')
       .expect(201);
-    expect(done.body).toMatchObject({ skipped: 1, failed: [] });
+    expect(started.body).toMatchObject({ status: 'running', total: 3 });
+    let job = started.body;
+    for (let i = 0; i < 50 && job.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      job = (await http().get(`/admin/import/jobs/${started.body.id}`).set(auth()).expect(200)).body;
+    }
+    expect(job).toMatchObject({ status: 'done', processed: 3, createdCount: 2 });
+    const done = { body: job.result };
+    expect(done.body).toMatchObject({ skipped: 1, existing: 0, failed: [] });
+    const recent = await http().get('/admin/import/jobs').set(auth()).expect(200);
+    expect(recent.body[0]).toMatchObject({ id: started.body.id, status: 'done' });
+    expect(recent.body[0].result).toBeUndefined();
+
+    // Importing the same file again skips what already exists.
+    const again = await http()
+      .post('/admin/import/products')
+      .query({ downloadImages: 'false' })
+      .set(auth())
+      .attach('file', file, 'products.xlsx')
+      .expect(201);
+    let job2 = again.body;
+    for (let i = 0; i < 50 && job2.status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      job2 = (await http().get(`/admin/import/jobs/${again.body.id}`).set(auth()).expect(200)).body;
+    }
+    expect(job2.result).toMatchObject({ created: [], skipped: 1, existing: 2 });
     expect(done.body.created.map((c: { sku: string }) => c.sku)).toEqual(['RG003', 'RG004']);
     const ruby = await http().get(`/admin/products/${done.body.created[0].id}`).set(auth()).expect(200);
     expect(ruby.body.variants.map((v: { sku: string }) => v.sku)).toEqual(['RG003-01', 'RG003-02', 'RG003-03']);

@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import writeXlsxFile, { type Row } from 'write-excel-file/node';
-import { ApprovalsService } from '../approvals/approvals.service';
+import { ApprovalRequiredException, ApprovalsService } from '../approvals/approvals.service';
 import { type CategoryWrite, writeCategories } from '../catalog/category-writes';
 import type { AuthUser } from '../common/decorators';
 import { MediaService } from '../media/media.service';
@@ -23,9 +24,61 @@ export interface ProductPreviewRow {
   prices: { storefront: string; price: number; discountPercent: number }[];
   errors: string[];
   warnings: string[];
+  /** A product with this name already exists in this category (from an earlier import, for example). */
+  exists?: boolean;
   /** Ready to create when there are no errors. */
   input?: ProductInput;
 }
+
+export interface ProductImportResult {
+  created: { row: number; id: string; sku: string; name: string; warnings: string[] }[];
+  failed: { row: number; name?: string; error: string }[];
+  skipped: number;
+  /** Rows left out because the product already exists. */
+  existing: number;
+  /** Rows waiting for an approver instead of being created now. */
+  sentForApproval?: number;
+  columnsMissing: string[];
+}
+
+export interface ImportJob {
+  id: string;
+  userId: string;
+  filename?: string;
+  status: 'running' | 'done' | 'failed';
+  total: number;
+  processed: number;
+  createdCount: number;
+  failedCount: number;
+  imagesDone: number;
+  imagesTotal: number;
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  result?: ProductImportResult;
+}
+
+/** Runs at most `limit` tasks at a time. */
+function limiter(limit: number) {
+  let active = 0;
+  const queue: (() => void)[] = [];
+  const next = () => {
+    active--;
+    queue.shift()?.();
+  };
+  return <T>(task: () => Promise<T>) =>
+    new Promise<T>((resolve, reject) => {
+      const start = () => {
+        active++;
+        task().then(resolve, reject).finally(next);
+      };
+      if (active < limit) start();
+      else queue.push(start);
+    });
+}
+
+const IMAGE_CONCURRENCY = 6;
+const KEEP_JOBS_MS = 6 * 60 * 60 * 1000;
 
 export interface PurchaseLinePreview {
   row: number;
@@ -57,6 +110,8 @@ const bold = (value: string) => ({ value, fontWeight: 'bold' as const, backgroun
 
 @Injectable()
 export class ImportsService {
+  private readonly log = new Logger('Imports');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly products: ProductsService,
@@ -151,7 +206,8 @@ export class ImportsService {
     const unknownPriceCols = headers.filter(
       (h) => /price$/i.test(h.trim()) && !/^cost/i.test(h.trim()) && !sfCols.some((c) => c.price === headerKey(h)),
     );
-    const seen = new Set(existing.map((p) => `${p.categoryId}:${p.name.toLowerCase()}`));
+    const inDb = new Set(existing.map((p) => `${p.categoryId}:${p.name.toLowerCase()}`));
+    const seen = new Set(inDb);
 
     const out: ProductPreviewRow[] = rows.map(({ row, cells }) => {
       const errors: string[] = [];
@@ -195,9 +251,12 @@ export class ImportsService {
         });
       }
       if (!prices.length && sfCols.some((c) => c.price)) warnings.push('No storefront price, so it will not show on any storefront');
+      let exists = false;
       if (name && category) {
         const key = `${category.id}:${name.toLowerCase()}`;
-        if (seen.has(key)) warnings.push(`A product called "${name}" already exists in ${category.name}`);
+        exists = inDb.has(key);
+        if (exists) warnings.push(`A product called "${name}" already exists in ${category.name}`);
+        else if (seen.has(key)) warnings.push(`"${name}" appears more than once in this file`);
         seen.add(key);
       }
       const variants = variantName ? variantValues.map((v) => ({ [variantName]: v })) : [];
@@ -212,6 +271,7 @@ export class ImportsService {
         prices,
         errors,
         warnings,
+        exists,
         input:
           errors.length || !name || !category || !status
             ? undefined
@@ -234,59 +294,170 @@ export class ImportsService {
       storefrontColumns: sfCols.filter((c) => c.price).map((c) => c.s.name),
       total: out.length,
       valid: out.filter((r) => !r.errors.length).length,
+      existing: out.filter((r) => !r.errors.length && r.exists).length,
       rows: out.map(({ input: _input, ...r }) => r),
       inputs: out,
     };
   }
 
-  /** Creates every valid row; invalid rows are skipped and reported. Image links are stored as WebP when asked. */
-  async importProducts(buffer: Buffer, filename: string | undefined, opts: { downloadImages: boolean; baseUrl: string; user: AuthUser }) {
+  private readonly jobs = new Map<string, ImportJob>();
+
+  /** Starts a product import in the background and returns its job at once; follow it with job(). */
+  async startProductImport(
+    buffer: Buffer,
+    filename: string | undefined,
+    opts: { downloadImages: boolean; skipExisting: boolean; baseUrl: string; user: AuthUser },
+  ) {
     const preview = await this.previewProducts(buffer, filename);
-    if (preview.columnsMissing.length) return { created: [], failed: [], skipped: preview.total, columnsMissing: preview.columnsMissing };
-    const created: { row: number; id: string; sku: string; name: string; warnings: string[] }[] = [];
-    const failed: { row: number; name?: string; error: string }[] = [];
+    const now = Date.now();
+    for (const [id, j] of this.jobs) if (j.finishedAt && now - Date.parse(j.finishedAt) > KEEP_JOBS_MS) this.jobs.delete(id);
+    const job: ImportJob = {
+      id: randomUUID(),
+      userId: opts.user.id,
+      filename,
+      status: 'running',
+      total: preview.total,
+      processed: 0,
+      createdCount: 0,
+      failedCount: 0,
+      imagesDone: 0,
+      imagesTotal: 0,
+      startedAt: new Date().toISOString(),
+    };
+    this.jobs.set(job.id, job);
+    this.runProductImport(job, preview, filename, opts)
+      .then((result) => {
+        job.result = result;
+        job.status = 'done';
+      })
+      .catch((e: Error) => {
+        job.status = 'failed';
+        job.error = e.message;
+        this.log.error(`Product import ${job.id} failed: ${e.stack ?? e.message}`);
+      })
+      .finally(() => {
+        job.finishedAt = new Date().toISOString();
+      });
+    return this.publicJob(job);
+  }
+
+  /** A job started by this user; the result is included once it has finished. */
+  job(id: string, user: AuthUser) {
+    const job = this.jobs.get(id);
+    if (!job || job.userId !== user.id) throw new NotFoundException('That import is not running any more');
+    return this.publicJob(job);
+  }
+
+  /** This user's imports from the last few hours, newest first, without the full results. */
+  recentJobs(user: AuthUser) {
+    return [...this.jobs.values()]
+      .filter((j) => j.userId === user.id)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .map(({ result: _r, userId: _u, ...j }) => j);
+  }
+
+  private publicJob({ userId: _u, ...job }: ImportJob) {
+    return job;
+  }
+
+  /** Creates every valid row in sheet order; images download a few at a time ahead of the rows that need them. */
+  private async runProductImport(
+    job: ImportJob,
+    preview: Awaited<ReturnType<ImportsService['previewProducts']>>,
+    filename: string | undefined,
+    opts: { downloadImages: boolean; skipExisting: boolean; baseUrl: string; user: AuthUser },
+  ): Promise<ProductImportResult> {
+    if (preview.columnsMissing.length) {
+      job.processed = job.total;
+      return { created: [], failed: [], skipped: preview.total, existing: 0, columnsMissing: preview.columnsMissing };
+    }
+    const created: ProductImportResult['created'] = [];
+    const failed: ProductImportResult['failed'] = [];
     let skipped = 0;
+    let existing = 0;
     const held = await this.approvals.needsApproval(opts.user, 'product.create');
     const toHold: ProductInput[] = [];
-    for (const r of preview.inputs) {
-      if (!r.input) {
-        skipped++;
-        continue;
-      }
-      const warnings: string[] = [];
-      const input = r.input;
-      if (opts.downloadImages && input.images.length) {
-        input.images = await Promise.all(
-          input.images.map(async (img) => {
-            try {
-              return { ...img, url: (await this.media.importUrl(img.url, opts.baseUrl)).url };
-            } catch (e) {
-              warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
-              return img;
-            }
-          }),
+    const rows = preview.inputs.map((r) => ({ ...r, skip: !r.input || (opts.skipExisting && r.exists) }));
+
+    // Start every download now; the limiter keeps a few running at a time, and the same link is fetched once.
+    const limit = limiter(IMAGE_CONCURRENCY);
+    const byUrl = new Map<string, Promise<string>>();
+    const download = (url: string) => {
+      let p = byUrl.get(url);
+      if (!p) {
+        job.imagesTotal++;
+        p = limit(() => this.media.importUrl(url, opts.baseUrl)).then(
+          (img) => {
+            job.imagesDone++;
+            return img.url;
+          },
+          (e: Error) => {
+            job.imagesDone++;
+            throw e;
+          },
         );
+        p.catch(() => undefined);
+        byUrl.set(url, p);
       }
-      if (held) {
-        toHold.push(input);
-        continue;
-      }
+      return p;
+    };
+    const images = rows.map((r) =>
+      !r.skip && opts.downloadImages && r.input?.images.length ? r.input.images.map((img) => ({ img, url: download(img.url) })) : undefined,
+    );
+
+    for (const [i, r] of rows.entries()) {
       try {
-        const p = await this.products.create(input);
-        created.push({ row: r.row, id: p.id, sku: p.sku, name: p.name, warnings });
-      } catch (e) {
-        failed.push({ row: r.row, name: input.name, error: (e as Error).message });
+        if (r.skip || !r.input) {
+          if (r.input) existing++;
+          else skipped++;
+          continue;
+        }
+        const warnings: string[] = [];
+        const input = r.input;
+        const pending = images[i];
+        if (pending) {
+          input.images = await Promise.all(
+            pending.map(async ({ img, url }) => {
+              try {
+                return { ...img, url: await url };
+              } catch (e) {
+                warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
+                return img;
+              }
+            }),
+          );
+        }
+        if (held) {
+          toHold.push(input);
+          continue;
+        }
+        try {
+          const p = await this.products.create(input);
+          created.push({ row: r.row, id: p.id, sku: p.sku, name: p.name, warnings });
+          job.createdCount++;
+        } catch (e) {
+          failed.push({ row: r.row, name: input.name, error: (e as Error).message });
+          job.failedCount++;
+        }
+      } finally {
+        job.processed++;
       }
     }
+    let sentForApproval = 0;
     if (held && toHold.length) {
-      await this.approvals.gate(
-        opts.user,
-        'product.create',
-        { summary: `Import ${toHold.length} products from ${filename ?? 'a sheet'}`, payload: { bulk: toHold } },
-        async () => undefined,
-      );
+      try {
+        await this.approvals.gate(
+          opts.user,
+          'product.create',
+          { summary: `Import ${toHold.length} products from ${filename ?? 'a sheet'}`, payload: { bulk: toHold } },
+          async () => undefined,
+        );
+      } catch (e) {
+        if (!(e instanceof ApprovalRequiredException)) throw e;
+        sentForApproval = toHold.length;
+      }
     }
-    return { created, failed, skipped, columnsMissing: [] as string[] };
+    return { created, failed, skipped, existing, sentForApproval, columnsMissing: [] };
   }
 
   async categoryTemplate() {

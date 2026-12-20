@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Header,
+  Param,
   Post,
   Query,
   Req,
@@ -24,6 +25,7 @@ type Upload = { buffer: Buffer; originalname?: string } | undefined;
 const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const fileInterceptor = FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_BYTES } });
 const importQuery = z.object({ downloadImages: z.enum(['true', 'false']).default('true') });
+const productImportQuery = importQuery.extend({ skipExisting: z.enum(['true', 'false']).default('true') });
 
 function need(file: Upload) {
   if (!file) throw new BadRequestException('Attach an .xlsx or .csv file in the "file" field');
@@ -57,16 +59,30 @@ export class ImportsController {
   @UseInterceptors(fileInterceptor)
   importProducts(
     @UploadedFile() file: Upload,
-    @Query(new ZodPipe(importQuery)) q: z.infer<typeof importQuery>,
+    @Query(new ZodPipe(productImportQuery)) q: z.infer<typeof productImportQuery>,
     @Req() req: Request,
     @CurrentUser() user: AuthUser,
   ) {
     const f = need(file);
-    return this.imports.importProducts(f.buffer, f.originalname, {
+    return this.imports.startProductImport(f.buffer, f.originalname, {
       downloadImages: q.downloadImages === 'true',
+      skipExisting: q.skipExisting === 'true',
       baseUrl: baseUrl(req),
       user,
     });
+  }
+
+  /** Imports this user started in the last few hours, so the page can pick a running one up again. */
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Get('jobs')
+  jobs(@CurrentUser() user: AuthUser) {
+    return this.imports.recentJobs(user);
+  }
+
+  @RequirePermission(PERMISSIONS.productsWrite)
+  @Get('jobs/:id')
+  job(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.imports.job(id, user);
   }
 
   @RequirePermission(PERMISSIONS.productsRead)
