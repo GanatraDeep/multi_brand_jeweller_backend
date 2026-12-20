@@ -17,6 +17,7 @@ import { SuperAdminOnly } from '../common/decorators';
 import { patchSchema, ZodPipe } from '../common/zod.pipe';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { type CheckoutSettingsInput, checkoutSettingsSchema, readCheckoutSettings, writeCheckoutSettings } from './checkout-settings';
 import { defaultHomeSections, defaultPages, designSchema, pageSchema, readDesign, type StoreDesign, type StorePageInput } from './design';
 
 /** Makes sure a brand has a home page and the starter pages. Safe to call on every read. */
@@ -130,6 +131,26 @@ export class StudioController {
     await this.storefront(id);
     const sf = await this.prisma.storefront.update({ where: { id }, data: { theme: body as Prisma.InputJsonValue } });
     return readDesign(sf.theme);
+  }
+
+  @Get('checkout')
+  async checkoutSettings(@Param('storefrontId', ParseUUIDPipe) id: string) {
+    return readCheckoutSettings((await this.storefront(id)).settings);
+  }
+
+  @SuperAdminOnly()
+  @Put('checkout')
+  async saveCheckoutSettings(
+    @Param('storefrontId', ParseUUIDPipe) id: string,
+    @Body(new ZodPipe(checkoutSettingsSchema)) body: CheckoutSettingsInput,
+  ) {
+    const sf = await this.storefront(id);
+    if (body.razorpay.enabled && !body.razorpay.keyId) throw new BadRequestException('Enter the Razorpay key id');
+    const settings = writeCheckoutSettings(sf.settings, body);
+    if (readCheckoutSettings(settings).razorpay.enabled && !readCheckoutSettings(settings).razorpay.keySecretSet)
+      throw new BadRequestException('Enter the Razorpay key secret');
+    const saved = await this.prisma.storefront.update({ where: { id }, data: { settings: settings as Prisma.InputJsonValue } });
+    return readCheckoutSettings(saved.settings);
   }
 
   @Get('pages')

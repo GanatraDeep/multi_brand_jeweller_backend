@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { round2 } from '../common/money';
 import { PrismaService } from '../prisma/prisma.service';
+import { checkoutDetails, type PayMethod, shippingFor } from '../storefronts/checkout-settings';
 import { type CartLine, type CustomerContext, priceCart, type Quote, toRule } from '../storefronts/discounts';
 import { presentPrice } from './store-presenter';
 
@@ -12,6 +13,7 @@ export interface CartItemInput {
 
 interface StoreRef {
   id: string;
+  settings?: unknown;
   priceDisplay: 'ACTUAL_AND_DISCOUNTED' | 'DISCOUNTED_ONLY' | 'ACTUAL_ONLY';
   defaultMoq: number;
 }
@@ -21,7 +23,11 @@ interface StoreRef {
 export class CartService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async quote(sf: StoreRef, items: CartItemInput[], opts: { code?: string | null; customer?: CustomerContext; shipping?: number } = {}) {
+  async quote(
+    sf: StoreRef,
+    items: CartItemInput[],
+    opts: { code?: string | null; customer?: CustomerContext; paymentMethod?: PayMethod } = {},
+  ) {
     const wanted = items.slice(0, 100);
     const skus = [...new Set(wanted.map((i) => i.sku))];
     const variants = await this.prisma.productVariant.findMany({
@@ -93,7 +99,13 @@ export class CartService {
       unitPrice: l.unitPrice,
       quantity: l.quantity,
     }));
-    const q: Quote = priceCart(cartLines, rules, opts);
+    // Delivery is charged on the bag after item discounts, so price once without it, then with it.
+    const first = priceCart(cartLines, rules, { code: opts.code, customer: opts.customer });
+    const itemsNet = round2(first.subtotal - first.lineDiscounts.reduce((a, b) => a + b, 0));
+    const fee = shippingFor(sf.settings, itemsNet);
+    const q: Quote = priceCart(cartLines, rules, { code: opts.code, customer: opts.customer, shipping: fee });
+    const cod = checkoutDetails(sf.settings).cod;
+    const codFee = opts.paymentMethod === 'COD' && lines.length ? cod.fee : 0;
     return {
       lines: lines.map((l, i) => ({
         ...l,
@@ -105,7 +117,8 @@ export class CartService {
       applied: q.applied,
       discountTotal: q.discountTotal,
       shipping: q.shipping,
-      total: q.total,
+      codFee,
+      total: round2(q.total + codFee),
       coupon: q.coupon,
       hints: q.hints,
     };

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, HttpCode, NotFoundException, Param, Post, Query } from '@nestjs/common';
+import { Controller, Get, Headers, NotFoundException, Param, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { Public } from '../common/decorators';
 import { paginate } from '../common/pagination';
@@ -6,9 +6,9 @@ import { ZodPipe } from '../common/zod.pipe';
 import type { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorefrontsService } from '../storefronts/storefronts.service';
+import { publicCheckout } from '../storefronts/checkout-settings';
 import { describe, toRule } from '../storefronts/discounts';
 import { ensurePages, liveDesign } from '../storefronts/studio.controller';
-import { CartService } from './cart.service';
 import { pickImages, presentPrice } from './store-presenter';
 
 /** "Colour:Gold|Silver;Size:7" → [["Colour", ["Gold", "Silver"]], ["Size", ["7"]]] */
@@ -47,11 +47,6 @@ const postCard = {
   publishedAt: true,
 } satisfies Prisma.BlogPostSelect;
 
-const quoteBody = z.object({
-  items: z.array(z.object({ sku: z.string().trim().min(1).max(60), quantity: z.number().int().min(1).max(999) })).max(100),
-  code: z.string().trim().max(30).nullable().optional(),
-});
-
 const productsQuery = z.object({
   category: z.string().optional(),
   search: z.string().optional(),
@@ -83,7 +78,6 @@ export class StoreController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storefronts: StorefrontsService,
-    private readonly cart: CartService,
   ) {}
 
   private async storefront(h: StoreHeaders) {
@@ -116,6 +110,7 @@ export class StoreController {
       defaultMoq: sf.defaultMoq,
       theme: design,
       settings: (settings.public ?? {}) as Record<string, unknown>,
+      checkout: publicCheckout(sf.settings),
     };
   }
 
@@ -204,14 +199,6 @@ export class StoreController {
           summary: describe(r, names),
         };
       });
-  }
-
-  /** Prices a bag with today's prices and offers; also checks a coupon code. */
-  @Post('cart/quote')
-  @HttpCode(200)
-  async quote(@Headers() h: StoreHeaders, @Body(new ZodPipe(quoteBody)) body: z.infer<typeof quoteBody>) {
-    const sf = await this.storefront(h);
-    return this.cart.quote(sf, body.items, { code: body.code });
   }
 
   @Get('categories')

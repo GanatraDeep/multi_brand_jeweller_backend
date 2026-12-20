@@ -91,6 +91,7 @@ model Storefront {
   pages           StorePage[]
   posts           BlogPost[]
   discounts       Discount[]
+  customerCodes   CustomerCode[]
 
   @@index([companyId])
 }
@@ -364,12 +365,14 @@ model Customer {
   createdAt    DateTime     @default(now())
   updatedAt    DateTime     @updatedAt
 
-  company    Company     @relation(fields: [companyId], references: [id])
-  storefront Storefront? @relation(fields: [storefrontId], references: [id])
-  sales      Sale[]
+  company     Company              @relation(fields: [companyId], references: [id])
+  storefront  Storefront?          @relation(fields: [storefrontId], references: [id])
+  sales       Sale[]
+  redemptions DiscountRedemption[]
 
   @@index([companyId])
   @@index([phone])
+  @@index([storefrontId, email])
 }
 
 // ───────────────────────── Purchases & sales ─────────────────────────
@@ -452,35 +455,46 @@ enum SaleStatus {
 
 /// A sales order from any source. Stock leaves inventory when the sale is created.
 model Sale {
-  id            String         @id @default(uuid()) @db.Uuid
-  companyId     String         @db.Uuid
-  storefrontId  String?        @db.Uuid
-  number        String
-  source        SaleSource
-  status        SaleStatus     @default(CREATED)
-  customerId    String?        @db.Uuid
-  saleDate      DateTime       @default(now())
-  subtotal      Decimal        @db.Decimal(12, 2)
-  discountTotal Decimal        @default(0) @db.Decimal(12, 2)
-  total         Decimal        @db.Decimal(12, 2)
-  amountPaid    Decimal        @default(0) @db.Decimal(12, 2)
-  paymentStatus PaymentStatus  @default(PENDING)
-  paymentMethod PaymentMethod?
-  notes         String?
-  salesPersonId String?        @db.Uuid
-  createdById   String         @db.Uuid
-  createdAt     DateTime       @default(now())
-  updatedAt     DateTime       @updatedAt
+  id              String         @id @default(uuid()) @db.Uuid
+  companyId       String         @db.Uuid
+  storefrontId    String?        @db.Uuid
+  number          String
+  source          SaleSource
+  status          SaleStatus     @default(CREATED)
+  customerId      String?        @db.Uuid
+  saleDate        DateTime       @default(now())
+  subtotal        Decimal        @db.Decimal(12, 2)
+  discountTotal   Decimal        @default(0) @db.Decimal(12, 2)
+  total           Decimal        @db.Decimal(12, 2)
+  amountPaid      Decimal        @default(0) @db.Decimal(12, 2)
+  paymentStatus   PaymentStatus  @default(PENDING)
+  paymentMethod   PaymentMethod?
+  notes           String?
+  /// Website orders: delivery charge, delivery address, codes used and the online payment.
+  shippingTotal   Decimal        @default(0) @db.Decimal(12, 2)
+  shippingAddress Json?
+  discountCodes   String[]       @default([])
+  /// Secret for the customer's order page link.
+  accessToken     String?        @unique
+  /// e.g. "razorpay", with the provider's order id.
+  paymentProvider String?
+  paymentRef      String?
+  salesPersonId   String?        @db.Uuid
+  /// Null for orders placed on a website.
+  createdById     String?        @db.Uuid
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
 
-  company     Company     @relation(fields: [companyId], references: [id])
-  storefront  Storefront? @relation(fields: [storefrontId], references: [id])
-  customer    Customer?   @relation(fields: [customerId], references: [id])
-  salesPerson User?       @relation("SaleSalesPerson", fields: [salesPersonId], references: [id])
-  createdBy   User        @relation("SaleCreatedBy", fields: [createdById], references: [id])
+  company     Company              @relation(fields: [companyId], references: [id])
+  storefront  Storefront?          @relation(fields: [storefrontId], references: [id])
+  customer    Customer?            @relation(fields: [customerId], references: [id])
+  salesPerson User?                @relation("SaleSalesPerson", fields: [salesPersonId], references: [id])
+  createdBy   User?                @relation("SaleCreatedBy", fields: [createdById], references: [id])
   items       SaleItem[]
   payments    Payment[]
   events      SaleEvent[]
   invoice     Invoice?
+  redemptions DiscountRedemption[]
 
   @@unique([companyId, number])
   @@index([saleDate])
@@ -492,12 +506,12 @@ model SaleEvent {
   id        String     @id @default(uuid()) @db.Uuid
   saleId    String     @db.Uuid
   status    SaleStatus
-  userId    String     @db.Uuid
+  userId    String?    @db.Uuid
   note      String?
   createdAt DateTime   @default(now())
 
-  sale Sale @relation(fields: [saleId], references: [id], onDelete: Cascade)
-  user User @relation(fields: [userId], references: [id])
+  sale Sale  @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id])
 
   @@index([saleId, createdAt])
 }
@@ -897,6 +911,38 @@ model Discount {
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
 
+  redemptions DiscountRedemption[]
+
   @@unique([storefrontId, code])
   @@index([storefrontId, kind, isActive])
+}
+
+/// One use of a discount on an order, for usage limits per customer.
+model DiscountRedemption {
+  id         String    @id @default(uuid()) @db.Uuid
+  discountId String    @db.Uuid
+  discount   Discount  @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  saleId     String    @db.Uuid
+  sale       Sale      @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  customerId String?   @db.Uuid
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  amount     Decimal   @db.Decimal(12, 2)
+  createdAt  DateTime  @default(now())
+
+  @@index([discountId, customerId])
+}
+
+/// A sign-in code emailed to a website customer. Only a hash is stored.
+model CustomerCode {
+  id           String     @id @default(uuid()) @db.Uuid
+  storefrontId String     @db.Uuid
+  storefront   Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  email        String
+  codeHash     String
+  attempts     Int        @default(0)
+  expiresAt    DateTime
+  usedAt       DateTime?
+  createdAt    DateTime   @default(now())
+
+  @@index([storefrontId, email, createdAt])
 }

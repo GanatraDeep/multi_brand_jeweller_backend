@@ -7,7 +7,8 @@ import type { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import bcrypt from 'bcryptjs';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createHmac } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,7 +38,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     process.env.MAIL_TRANSPORT = 'memory';
     process.env.UPLOAD_DIR = mkdtempSync(join(tmpdir(), 'uploads-'));
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
-    app = moduleRef.createNestApplication();
+    app = moduleRef.createNestApplication({ rawBody: true });
     setupApp(app);
     await app.init();
 
@@ -45,7 +46,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost","Discount" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost","Discount","DiscountRedemption","CustomerCode" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -1200,5 +1201,183 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(again.body.discountTotal).toBe(0);
     await http().delete(`${url}/${coupon.body.id}`).set(auth()).expect(204);
     expect((await http().get(url).set(auth()).expect(200)).body).toHaveLength(2);
+  });
+  it('takes website orders: delivery, COD, coupons, Razorpay and customer sign-in', async () => {
+    const store = () => ({ 'X-Storefront-Host': 'fezy.test' });
+    const hoops = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Checkout hoops', categoryId, costPrice: 100, trackStock: false, listings: [{ storefrontId, price: 500, moq: 1 }] })
+      .expect(201);
+    const sku = hoops.body.sku as string;
+
+    const settingsUrl = `/admin/storefronts/${storefrontId}/checkout`;
+    expect((await http().get(settingsUrl).set(auth()).expect(200)).body).toMatchObject({ cod: { enabled: false } });
+    await http()
+      .put(settingsUrl)
+      .set(auth())
+      .send({ razorpay: { enabled: true, keyId: 'rzp_test_1' } })
+      .expect(400);
+    const saved = await http()
+      .put(settingsUrl)
+      .set(auth())
+      .send({
+        shipping: { flatFee: 60, freeAbove: 1000, note: '3 to 6 days' },
+        cod: { enabled: true, fee: 40 },
+        upi: { enabled: true, vpa: 'fezy@okhdfc', payeeName: 'Fezy' },
+        razorpay: { enabled: true, keyId: 'rzp_test_1', keySecret: 'rzp-secret', webhookSecret: 'wh-secret' },
+      })
+      .expect(200);
+    expect(saved.body.razorpay).toEqual({ enabled: true, keyId: 'rzp_test_1', keySecretSet: true, webhookSecretSet: true });
+    expect(JSON.stringify(saved.body)).not.toContain('rzp-secret');
+    // Saving again without the secrets keeps them.
+    await http()
+      .put(settingsUrl)
+      .set(auth())
+      .send({ ...saved.body, razorpay: { enabled: true, keyId: 'rzp_test_1' } })
+      .expect(200);
+    const config = await http().get('/store/config').set(store()).expect(200);
+    expect(config.body.checkout).toMatchObject({ enabled: true, methods: ['RAZORPAY', 'UPI', 'COD'], shipping: { flatFee: 60 } });
+
+    const quote = await http()
+      .post('/store/cart/quote')
+      .set(store())
+      .send({ items: [{ sku, quantity: 1 }] })
+      .expect(200);
+    expect(quote.body).toMatchObject({ subtotal: 500, shipping: 60, codFee: 0, total: 560 });
+    const free = await http()
+      .post('/store/cart/quote')
+      .set(store())
+      .send({ items: [{ sku, quantity: 2 }], paymentMethod: 'COD' })
+      .expect(200);
+    expect(free.body).toMatchObject({ shipping: 0, codFee: 40, total: 1040 });
+
+    await http()
+      .post(`/admin/storefronts/${storefrontId}/discounts`)
+      .set(auth())
+      .send({ name: 'First order', kind: 'COUPON', code: 'FIRST50', type: 'FIXED', value: 50, firstOrderOnly: true })
+      .expect(201);
+    const order = {
+      items: [{ sku, quantity: 1 }],
+      contact: { name: 'Riya Shah', email: 'Riya@example.com', phone: '9825012345' },
+      address: { line1: '12 MG Road', city: 'Rajkot', state: 'Gujarat', pincode: '360001' },
+    };
+    await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({ ...order, paymentMethod: 'BANK' })
+      .expect(400);
+    await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({ ...order, paymentMethod: 'COD', address: { ...order.address, pincode: '12' } })
+      .expect(400);
+    const cod = await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({ ...order, paymentMethod: 'COD', code: 'first50' })
+      .expect(201);
+    expect(cod.body.razorpay).toBeNull();
+    expect(cod.body.order).toMatchObject({
+      status: 'CREATED',
+      paymentStatus: 'PENDING',
+      paymentMethod: 'COD',
+      subtotal: 500,
+      discountTotal: 50,
+      shippingTotal: 100,
+      total: 550,
+      discountCodes: ['FIRST50'],
+    });
+    const view = await http().get(`/store/orders/${cod.body.order.token}`).set(store()).expect(200);
+    expect(view.body.items[0]).toMatchObject({ name: 'Checkout hoops', quantity: 1, discount: 50 });
+    await http().get('/store/orders/not-a-token').set(store()).expect(404);
+    const known = await http()
+      .post('/store/cart/quote')
+      .set(store())
+      .send({ items: [{ sku, quantity: 1 }], code: 'FIRST50', email: 'riya@example.com' })
+      .expect(200);
+    expect(known.body.coupon.status).toBe('not_eligible');
+    const again = await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({ ...order, paymentMethod: 'COD', code: 'FIRST50' })
+      .expect(400);
+    expect(again.body.message).toBe('This code is for first orders only');
+
+    const upi = await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({ ...order, paymentMethod: 'UPI' })
+      .expect(201);
+    expect(upi.body.order.pay.upi.link).toContain('pa=fezy%40okhdfc');
+    expect(upi.body.order.pay.upi.link).toContain('am=560.00');
+
+    // Razorpay: the order is created with Razorpay first, then confirmed by signature or webhook.
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'order_rzp_1', amount: 56000, currency: 'INR' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'order_rzp_2', amount: 56000, currency: 'INR' }), { status: 200 }));
+    const online = await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({ ...order, paymentMethod: 'RAZORPAY' })
+      .expect(201);
+    expect(online.body.razorpay).toMatchObject({ keyId: 'rzp_test_1', orderId: 'order_rzp_1', amount: 56000 });
+    const token = online.body.order.token;
+    const sign = (o: string, p: string) => createHmac('sha256', 'rzp-secret').update(`${o}|${p}`).digest('hex');
+    await http()
+      .post(`/store/orders/${token}/razorpay`)
+      .set(store())
+      .send({ orderId: 'order_rzp_1', paymentId: 'pay_1', signature: 'bad' })
+      .expect(401);
+    const paid = await http()
+      .post(`/store/orders/${token}/razorpay`)
+      .set(store())
+      .send({ orderId: 'order_rzp_1', paymentId: 'pay_1', signature: sign('order_rzp_1', 'pay_1') })
+      .expect(200);
+    expect(paid.body).toMatchObject({ paymentStatus: 'PAID', amountPaid: 560, due: 0 });
+    await http()
+      .post(`/store/orders/${token}/razorpay`)
+      .set(store())
+      .send({ orderId: 'order_rzp_1', paymentId: 'pay_1', signature: sign('order_rzp_1', 'pay_1') })
+      .expect(200);
+
+    const second = await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({ ...order, paymentMethod: 'RAZORPAY' })
+      .expect(201);
+    fetchSpy.mockRestore();
+    const event = JSON.stringify({
+      event: 'payment.captured',
+      payload: { payment: { entity: { id: 'pay_2', order_id: 'order_rzp_2', status: 'captured' } } },
+    });
+    const hook = (sig: string) =>
+      http().post('/store/razorpay/webhook/fezy').set('Content-Type', 'application/json').set('X-Razorpay-Signature', sig).send(event);
+    await hook('bad').expect(401);
+    await hook(createHmac('sha256', 'wh-secret').update(event).digest('hex')).expect(200);
+    expect((await http().get(`/store/orders/${second.body.order.token}`).set(store()).expect(200)).body.paymentStatus).toBe('PAID');
+
+    // Sign in with an emailed code and see past orders; the token never opens the admin.
+    const outbox = MailService.outbox;
+    await http().post('/store/account/code').set(store()).send({ email: 'riya@example.com' }).expect(200);
+    await http().post('/store/account/code').set(store()).send({ email: 'riya@example.com' }).expect(429);
+    const code = /\b(\d{6})\b/.exec(outbox[outbox.length - 1].text)![1];
+    await http()
+      .post('/store/account/verify')
+      .set(store())
+      .send({ email: 'riya@example.com', code: code === '000000' ? '111111' : '000000' })
+      .expect(401);
+    const signedIn = await http().post('/store/account/verify').set(store()).send({ email: 'riya@example.com', code }).expect(200);
+    const bearer = { Authorization: `Bearer ${signedIn.body.token}` };
+    const account = await http().get('/store/account').set(store()).set(bearer).expect(200);
+    expect(account.body.customer).toMatchObject({ name: 'Riya Shah', phone: '9825012345' });
+    expect(account.body.orders).toHaveLength(4);
+    await http().get('/auth/me').set(bearer).expect(401);
+    await http().get('/store/account').set(store()).expect(401);
+
+    // The shop sees the order like any other, with no staff member behind it.
+    const sales = await http().get('/admin/sales').set(auth()).query({ companyId, search: cod.body.order.number }).expect(200);
+    expect(sales.body.items[0]).toMatchObject({ source: 'WEBSITE', createdById: null });
   });
 });

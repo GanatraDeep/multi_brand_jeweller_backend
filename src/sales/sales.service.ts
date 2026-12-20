@@ -33,6 +33,17 @@ export const saleSchema = z.object({
 });
 export type SaleInput = z.infer<typeof saleSchema>;
 
+/** Extra details of an order placed on a website. */
+export interface WebOrderExtra {
+  shippingTotal: number;
+  shippingAddress: Prisma.InputJsonValue;
+  discountCodes: string[];
+  accessToken: string;
+  paymentProvider?: string;
+  /** Runs inside the same transaction once the order exists, e.g. to record coupon use. */
+  afterCreate?: (tx: Prisma.TransactionClient, sale: { id: string; customerId: string | null }) => Promise<void>;
+}
+
 @Injectable()
 export class SalesService {
   constructor(
@@ -40,8 +51,11 @@ export class SalesService {
     private readonly inventory: InventoryService,
   ) {}
 
-  /** Records a sale and removes its quantities from stock; fails without changes if any SKU lacks stock. */
-  create(companyId: string, userId: string, input: SaleInput) {
+  /**
+   * Records a sale and removes its quantities from stock; fails without changes if any SKU lacks stock.
+   * `userId` is null for orders customers place on a website.
+   */
+  create(companyId: string, userId: string | null, input: SaleInput, web?: WebOrderExtra) {
     return this.prisma.$transaction(async (tx) => {
       const variants = await this.inventory.variantsBySku(
         tx,
@@ -76,7 +90,8 @@ export class SalesService {
       });
       const subtotal = round2(lines.reduce((s, l) => s + l.quantity * l.unitPrice, 0));
       const discountTotal = round2(lines.reduce((s, l) => s + l.discount, 0));
-      const total = round2(subtotal - discountTotal);
+      const shippingTotal = round2(web?.shippingTotal ?? 0);
+      const total = round2(subtotal - discountTotal + shippingTotal);
 
       let customerId = input.customerId;
       if (!customerId && input.customer) {
@@ -102,6 +117,13 @@ export class SalesService {
           createdById: userId,
           notes: input.notes,
           items: { create: lines },
+          ...(web && {
+            shippingTotal,
+            shippingAddress: web.shippingAddress,
+            discountCodes: web.discountCodes,
+            accessToken: web.accessToken,
+            paymentProvider: web.paymentProvider,
+          }),
         },
       });
       await tx.saleEvent.create({ data: { saleId: sale.id, status: 'CREATED', userId } });
@@ -111,10 +133,11 @@ export class SalesService {
       for (const l of lines) {
         await this.inventory.stockOut(
           tx,
-          { variantId: l.variantId, quantity: l.quantity, type: 'SALE', saleId: sale.id, createdById: userId },
+          { variantId: l.variantId, quantity: l.quantity, type: 'SALE', saleId: sale.id, createdById: userId ?? undefined },
           l.sku,
         );
       }
+      await web?.afterCreate?.(tx, sale);
       return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: saleInclude });
     });
   }

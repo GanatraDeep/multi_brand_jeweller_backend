@@ -1,0 +1,132 @@
+import { Body, Controller, Get, Headers, HttpCode, NotFoundException, Param, Patch, Post, type RawBodyRequest, Req } from '@nestjs/common';
+import type { Request } from 'express';
+import { z } from 'zod';
+import { Public } from '../common/decorators';
+import { ZodPipe } from '../common/zod.pipe';
+import { PrismaService } from '../prisma/prisma.service';
+import { StorefrontsService } from '../storefronts/storefronts.service';
+import { type CheckoutInput, CheckoutService, checkoutSchema } from './checkout.service';
+import { CustomerAuthService, present } from './customer-auth.service';
+
+interface StoreHeaders {
+  'x-storefront'?: string;
+  'x-storefront-host'?: string;
+  host?: string;
+  authorization?: string;
+}
+
+const quoteSchema = z.object({
+  items: checkoutSchema.shape.items,
+  code: z.string().trim().max(30).nullable().optional(),
+  paymentMethod: checkoutSchema.shape.paymentMethod.optional(),
+  /** At checkout, so first-order and per-customer limits are checked before the order is placed. */
+  email: z.email().max(120).optional(),
+});
+const emailSchema = z.object({ email: z.email().max(120) });
+const verifySchema = z.object({
+  email: z.email().max(120),
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Enter the 6-digit code'),
+});
+const profileSchema = z.object({
+  name: z.string().trim().min(2).max(80).optional(),
+  phone: z.string().trim().max(20).optional(),
+  address: z.string().trim().max(400).optional(),
+});
+const razorpaySchema = z.object({
+  orderId: z.string().min(1).max(60),
+  paymentId: z.string().min(1).max(60),
+  signature: z.string().min(1).max(200),
+});
+
+/** Bag, checkout, payments and customer accounts of every brand's website. */
+@Public()
+@Controller('store')
+export class CheckoutController {
+  constructor(
+    private readonly storefronts: StorefrontsService,
+    private readonly checkout: CheckoutService,
+    private readonly customers: CustomerAuthService,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  private async storefront(h: StoreHeaders) {
+    const sf = h['x-storefront']
+      ? await this.storefronts.resolveBySlug(h['x-storefront'])
+      : await this.storefronts.resolveByHost(h['x-storefront-host'] ?? h.host ?? '');
+    if (!sf) throw new NotFoundException('Unknown storefront');
+    return sf;
+  }
+
+  /** Prices a bag with today's prices and offers, the shopper's history and the delivery charge. */
+  @Post('cart/quote')
+  @HttpCode(200)
+  async quote(@Headers() h: StoreHeaders, @Body(new ZodPipe(quoteSchema)) body: z.infer<typeof quoteSchema>) {
+    const sf = await this.storefront(h);
+    const customer =
+      (await this.customers.fromHeader(sf, h.authorization)) ??
+      (body.email
+        ? await this.prisma.customer.findFirst({
+            where: { storefrontId: sf.id, email: { equals: body.email, mode: 'insensitive' } },
+            orderBy: { createdAt: 'asc' },
+          })
+        : null);
+    return this.checkout.quote(sf, body.items, body.code, body.paymentMethod, customer);
+  }
+
+  @Post('checkout')
+  async place(@Headers() h: StoreHeaders, @Body(new ZodPipe(checkoutSchema)) body: CheckoutInput) {
+    const sf = await this.storefront(h);
+    return this.checkout.place(sf, body, await this.customers.fromHeader(sf, h.authorization));
+  }
+
+  @Get('orders/:token')
+  async order(@Headers() h: StoreHeaders, @Param('token') token: string) {
+    return this.checkout.view(await this.storefront(h), token);
+  }
+
+  @Post('orders/:token/razorpay')
+  @HttpCode(200)
+  async razorpay(
+    @Headers() h: StoreHeaders,
+    @Param('token') token: string,
+    @Body(new ZodPipe(razorpaySchema)) body: z.infer<typeof razorpaySchema>,
+  ) {
+    return this.checkout.confirmRazorpay(await this.storefront(h), token, body);
+  }
+
+  /** Set this URL as the webhook in the Razorpay dashboard, with the same secret as in the studio. */
+  @Post('razorpay/webhook/:slug')
+  @HttpCode(200)
+  async webhook(@Param('slug') slug: string, @Req() req: RawBodyRequest<Request>, @Headers('x-razorpay-signature') signature?: string) {
+    return this.checkout.webhook(await this.storefront({ 'x-storefront': slug }), req.rawBody, signature);
+  }
+
+  @Post('account/code')
+  @HttpCode(200)
+  async sendCode(@Headers() h: StoreHeaders, @Body(new ZodPipe(emailSchema)) body: z.infer<typeof emailSchema>) {
+    return this.customers.sendCode(await this.storefront(h), body.email);
+  }
+
+  @Post('account/verify')
+  @HttpCode(200)
+  async verify(@Headers() h: StoreHeaders, @Body(new ZodPipe(verifySchema)) body: z.infer<typeof verifySchema>) {
+    return this.customers.verify(await this.storefront(h), body.email, body.code);
+  }
+
+  @Get('account')
+  async account(@Headers() h: StoreHeaders) {
+    const sf = await this.storefront(h);
+    const c = await this.customers.require(sf, h.authorization);
+    return { customer: present(c), orders: await this.checkout.orders(sf, c.id) };
+  }
+
+  @Patch('account')
+  async updateAccount(@Headers() h: StoreHeaders, @Body(new ZodPipe(profileSchema)) body: z.infer<typeof profileSchema>) {
+    const sf = await this.storefront(h);
+    const c = await this.customers.require(sf, h.authorization);
+    return present(await this.prisma.customer.update({ where: { id: c.id }, data: body }));
+  }
+}
