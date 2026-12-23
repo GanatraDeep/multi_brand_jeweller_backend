@@ -131,6 +131,9 @@ gunzip -c backups/<file>.sql.gz | docker compose --env-file .env --env-file vers
 docker compose --env-file .env --env-file versions.env start api
 ```
 
+**Backups made in the admin** (Backup & restore) live in the `backups` volume of the environment, apart from the nightly
+dumps above. Download the important ones: a copy on the same server is lost with the server.
+
 **Off-server backups:** install an rclone remote (e.g. Cloudflare R2) as the `deploy` user and set
 `RCLONE_REMOTE=r2:jeweller-backups` in the environment's `.env`.
 

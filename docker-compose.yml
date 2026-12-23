@@ -26,6 +26,7 @@ x-api: &api
     ALLOW_PRIVATE_MEDIA_URLS: "true"
   volumes:
     - uploads:/app/uploads
+    - backups:/app/backups
 
 services:
   postgres:
@@ -84,3 +85,4 @@ services:
 volumes:
   pgdata:
   uploads:
+  backups:

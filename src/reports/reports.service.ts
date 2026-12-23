@@ -32,6 +32,29 @@ const fyStart = (d: string) => {
   return dayStart(`${m >= 4 ? y : y - 1}-04-01`);
 };
 
+/** Age bands of a dues report, in days since the bill. */
+export const DUE_BANDS = [
+  { label: '0–30 days', min: 0, max: 30 },
+  { label: '31–60 days', min: 31, max: 60 },
+  { label: '61–90 days', min: 61, max: 90 },
+  { label: 'Over 90 days', min: 91, max: Number.POSITIVE_INFINITY },
+];
+
+export type DuesSide = 'customers' | 'suppliers';
+
+interface DueBill {
+  id: string;
+  number: string;
+  date: Date;
+  days: number;
+  company: string | null;
+  storefront: string | null;
+  paymentStatus: string;
+  total: number;
+  paid: number;
+  due: number;
+}
+
 const uuidList = (ids: string[]) => Prisma.join(ids.map((id) => Prisma.sql`${id}::uuid`));
 const n = (v: unknown) => Number(v ?? 0);
 
@@ -402,5 +425,98 @@ export class ReportsService {
     for (const e of events) get(e.id, e.name).steps[e.status] = n(e.count);
     for (const s of sold) Object.assign(get(s.id, s.name), { sold: n(s.orders), soldValue: n(s.value) });
     return { from: r.from, to: r.to, items: [...people.values()].sort((a, b) => b.soldValue - a.soldValue) };
+  }
+
+  /** Every unpaid bill as of now, grouped by who owes it (customers) or whom we owe (suppliers), with ageing. */
+  async dues(scope: CompanyScopeValue, side: DuesSide, q: { search?: string; minDays?: number } = {}) {
+    type Row = {
+      id: string;
+      number: string;
+      date: Date;
+      day: string;
+      total: string;
+      paid: string;
+      paymentStatus: string;
+      company: string | null;
+      storefront: string | null;
+      partyId: string | null;
+      name: string | null;
+      phone: string | null;
+      email: string | null;
+    };
+    const localDay = (column: string) => Prisma.raw(`to_char((${column} AT TIME ZONE 'UTC') AT TIME ZONE '${TZ}', 'YYYY-MM-DD')`);
+    const rows =
+      side === 'customers'
+        ? await this.prisma.$queryRaw<Row[]>`
+            SELECT s.id, s.number, s."saleDate" AS date, ${localDay('s."saleDate"')} AS day, s.total, s."amountPaid" AS paid, s."paymentStatus",
+                   co.name AS company, sf.name AS storefront, c.id AS "partyId", c.name, c.phone, c.email
+            FROM "Sale" s JOIN "Company" co ON co.id = s."companyId"
+            LEFT JOIN "Storefront" sf ON sf.id = s."storefrontId" LEFT JOIN "Customer" c ON c.id = s."customerId"
+            WHERE s.status <> 'CANCELLED' AND s.total > s."amountPaid" ${this.salesFilter(scope)}
+            ORDER BY s."saleDate", s.number`
+        : await this.prisma.$queryRaw<Row[]>`
+            SELECT p.id, p.number, p."purchaseDate" AS date, ${localDay('p."purchaseDate"')} AS day, p.total, p."amountPaid" AS paid, p."paymentStatus",
+                   co.name AS company, NULL AS storefront, v.id AS "partyId", v.name, v.phone, v.email
+            FROM "Purchase" p LEFT JOIN "Company" co ON co.id = p."companyId" LEFT JOIN "Supplier" v ON v.id = p."supplierId"
+            WHERE p.total > p."amountPaid" ${this.purchaseFilter(scope)}
+            ORDER BY p."purchaseDate", p.number`;
+
+    const today = todayIst();
+    const search = q.search?.trim().toLowerCase();
+    const cents = (v: number) => Math.round(v * 100) / 100;
+    const parties = new Map<
+      string,
+      { id: string | null; name: string; phone: string | null; email: string | null; due: number; bands: number[]; bills: DueBill[] }
+    >();
+    const bands = DUE_BANDS.map((b) => ({ label: b.label, due: 0, bills: 0 }));
+    for (const r of rows) {
+      const days = Math.max(0, Math.round((dayStart(today).getTime() - dayStart(r.day).getTime()) / 86400000));
+      if (days < (q.minDays ?? 0)) continue;
+      const name = r.name ?? (side === 'customers' ? 'Walk-in customers' : 'No supplier named');
+      if (search && ![name, r.phone, r.number].some((t) => t?.toLowerCase().includes(search))) continue;
+      const due = cents(n(r.total) - n(r.paid));
+      const band = DUE_BANDS.findIndex((b) => days >= b.min && days <= b.max);
+      const key = r.partyId ?? '';
+      const party = parties.get(key) ?? {
+        id: r.partyId,
+        name,
+        phone: r.phone,
+        email: r.email,
+        due: 0,
+        bands: DUE_BANDS.map(() => 0),
+        bills: [],
+      };
+      parties.set(key, party);
+      party.due = cents(party.due + due);
+      party.bands[band] = cents(party.bands[band] + due);
+      party.bills.push({
+        id: r.id,
+        number: r.number,
+        date: r.date,
+        days,
+        company: r.company,
+        storefront: r.storefront,
+        paymentStatus: r.paymentStatus,
+        total: n(r.total),
+        paid: n(r.paid),
+        due,
+      });
+      bands[band].due = cents(bands[band].due + due);
+      bands[band].bills++;
+    }
+    const items = [...parties.values()]
+      .map((p) => ({ ...p, oldestDays: Math.max(...p.bills.map((b) => b.days)) }))
+      .sort((a, b) => b.due - a.due);
+    return {
+      side,
+      asOf: today,
+      bands,
+      totals: {
+        due: cents(items.reduce((t, i) => t + i.due, 0)),
+        parties: items.length,
+        bills: items.reduce((t, i) => t + i.bills.length, 0),
+      },
+      items,
+    };
   }
 }

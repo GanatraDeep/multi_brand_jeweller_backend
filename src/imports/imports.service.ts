@@ -378,6 +378,10 @@ export class ImportsService {
     return this.publicJob(job);
   }
 
+  isRunning() {
+    return [...this.jobs.values()].some((j) => j.status === 'running');
+  }
+
   /** A job started by this user; the result is included once it has finished. */
   job(id: string, user: AuthUser) {
     const job = this.jobs.get(id);

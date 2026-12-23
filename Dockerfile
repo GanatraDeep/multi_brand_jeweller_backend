@@ -20,7 +20,9 @@ COPY package.json prisma.config.ts ./
 COPY prisma ./prisma
 # Uploaded images (converted to WebP). Mount a volume here so they survive redeploys.
 ENV UPLOAD_DIR=/app/uploads
-RUN mkdir -p /app/uploads && chown node:node /app/uploads
+# Backups made in the admin. Private: never served, unlike uploads. Mount a volume here too.
+ENV BACKUP_DIR=/app/backups
+RUN mkdir -p /app/uploads /app/backups && chown node:node /app/uploads /app/backups
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD node -e "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
