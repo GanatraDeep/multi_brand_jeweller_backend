@@ -444,9 +444,13 @@ model PurchaseItem {
 enum SaleSource {
   ERP
   WEBSITE
+  /// The brand's own app.
   DESKTOP_APP
   PHONE
+  /// Older staff entries; counted as offline with ERP.
   MANUAL
+  VIDEO_CALL
+  OFFLINE
 }
 
 enum SaleStatus {
@@ -455,41 +459,59 @@ enum SaleStatus {
   VERIFIED
   PACKED
   SHIPPED
+  DELIVERED
   COMPLETED
   CANCELLED
 }
 
 /// A sales order from any source. Stock leaves inventory when the sale is created.
 model Sale {
-  id              String         @id @default(uuid()) @db.Uuid
-  companyId       String         @db.Uuid
-  storefrontId    String?        @db.Uuid
-  number          String
-  source          SaleSource
-  status          SaleStatus     @default(CREATED)
-  customerId      String?        @db.Uuid
-  saleDate        DateTime       @default(now())
-  subtotal        Decimal        @db.Decimal(12, 2)
-  discountTotal   Decimal        @default(0) @db.Decimal(12, 2)
-  total           Decimal        @db.Decimal(12, 2)
-  amountPaid      Decimal        @default(0) @db.Decimal(12, 2)
-  paymentStatus   PaymentStatus  @default(PENDING)
-  paymentMethod   PaymentMethod?
-  notes           String?
+  id                  String         @id @default(uuid()) @db.Uuid
+  companyId           String         @db.Uuid
+  storefrontId        String?        @db.Uuid
+  number              String
+  source              SaleSource
+  status              SaleStatus     @default(CREATED)
+  customerId          String?        @db.Uuid
+  saleDate            DateTime       @default(now())
+  subtotal            Decimal        @db.Decimal(12, 2)
+  discountTotal       Decimal        @default(0) @db.Decimal(12, 2)
+  total               Decimal        @db.Decimal(12, 2)
+  amountPaid          Decimal        @default(0) @db.Decimal(12, 2)
+  paymentStatus       PaymentStatus  @default(PENDING)
+  paymentMethod       PaymentMethod?
+  notes               String?
   /// Website orders: delivery charge, delivery address, codes used and the online payment.
-  shippingTotal   Decimal        @default(0) @db.Decimal(12, 2)
-  shippingAddress Json?
-  discountCodes   String[]       @default([])
+  shippingTotal       Decimal        @default(0) @db.Decimal(12, 2)
+  shippingAddress     Json?
+  discountCodes       String[]       @default([])
   /// Secret for the customer's order page link.
-  accessToken     String?        @unique
+  accessToken         String?        @unique
   /// e.g. "razorpay", with the provider's order id.
-  paymentProvider String?
-  paymentRef      String?
-  salesPersonId   String?        @db.Uuid
+  paymentProvider     String?
+  paymentRef          String?
+  /// Discount staff gave on the whole order. Its amount is spread over the item lines, so line totals add up.
+  orderDiscountType   DiscountType?
+  orderDiscountValue  Decimal?       @db.Decimal(12, 2)
+  orderDiscountAmount Decimal        @default(0) @db.Decimal(12, 2)
+  orderDiscountReason String?
+  /// Cash on delivery: whatever is not paid in advance is collected at the door.
+  isCod               Boolean        @default(false)
+  /// The part of a COD order the buyer pays before dispatch.
+  advanceAmount       Decimal        @default(0) @db.Decimal(12, 2)
+  /// How a website buyer chose to pay the advance: RAZORPAY, UPI or BANK.
+  advanceMethod       String?
+  courier             String?
+  trackingNumber      String?
+  packageCount        Int            @default(1)
+  /// Kilograms, for the shipping sticker.
+  packageWeight       Decimal?       @db.Decimal(8, 3)
+  stickerPrintedAt    DateTime?
+  salesPersonId       String?        @db.Uuid
   /// Null for orders placed on a website.
-  createdById     String?        @db.Uuid
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  createdById         String?        @db.Uuid
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
 
   company     Company              @relation(fields: [companyId], references: [id])
   storefront  Storefront?          @relation(fields: [storefrontId], references: [id])
@@ -576,6 +598,18 @@ model LabelTemplate {
   isDefault Boolean  @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+/// Shipping sticker designs. A template can be tied to brands; the default covers the rest.
+model ShippingTemplate {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  /// Paper size and ordered blocks (see src/shipping/shipping-config.ts).
+  config        Json
+  storefrontIds String[] @default([])
+  isDefault     Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }
 
 // ───────────────────────── Approvals ─────────────────────────

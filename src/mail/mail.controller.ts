@@ -26,7 +26,7 @@ export const PROVIDER_PRESETS = {
   HOSTINGER: { host: 'smtp.hostinger.com', port: 465, secure: true },
 } as const;
 
-const ORDER_STAGES = ['PROCESSING', 'VERIFIED', 'PACKED', 'SHIPPED', 'COMPLETED', 'CANCELLED'] as const;
+const ORDER_STAGES = ['PROCESSING', 'VERIFIED', 'PACKED', 'SHIPPED', 'DELIVERED', 'COMPLETED', 'CANCELLED'] as const;
 export const ORDER_EMAIL_KEY = 'mail.orderUpdates';
 export const orderEmailSettingsSchema = z.object({
   enabled: z.boolean().default(true),

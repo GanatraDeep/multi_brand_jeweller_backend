@@ -8,6 +8,7 @@ const STAGE_TEXT: Record<string, { heading: string; line: string }> = {
   VERIFIED: { heading: 'Your order is confirmed', line: 'We have checked and confirmed your order.' },
   PACKED: { heading: 'Your order is packed', line: 'Your order is packed and will ship soon.' },
   SHIPPED: { heading: 'Your order is on its way', line: 'Your order has been shipped.' },
+  DELIVERED: { heading: 'Your order was delivered', line: 'Your order has been delivered. We hope you love it!' },
   COMPLETED: { heading: 'Your order is complete', line: 'Your order is complete. We hope you love it!' },
   CANCELLED: { heading: 'Your order was cancelled', line: 'Your order has been cancelled. Contact us if this is unexpected.' },
 };
@@ -37,11 +38,17 @@ export class OrderMailer {
     if (!settings.enabled || !settings.stages.includes(sale.status as (typeof settings.stages)[number])) return;
     const text = STAGE_TEXT[sale.status];
     if (!text) return;
+    const shipment = [sale.courier, sale.trackingNumber && `tracking number ${sale.trackingNumber}`].filter(Boolean).join(', ');
     const brand = sale.storefront?.name ?? sale.company.name;
     const content = emailLayout({
       brand,
       heading: text.heading,
-      lines: [`Hi ${sale.customer!.name},`, `${text.line} Order ${sale.number}.`, ...(note ? [note] : [])],
+      lines: [
+        `Hi ${sale.customer!.name},`,
+        `${text.line} Order ${sale.number}.`,
+        ...(sale.status === 'SHIPPED' && shipment ? [`Sent with ${shipment}.`] : []),
+        ...(note ? [note] : []),
+      ],
       footer: `Sent by ${brand}.`,
     });
     const sent = await this.mail.trySend('ORDER_UPDATES', { to, subject: `${text.heading} · ${sale.number}`, ...content });

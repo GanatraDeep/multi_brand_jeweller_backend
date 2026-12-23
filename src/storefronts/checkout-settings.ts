@@ -21,8 +21,21 @@ export const checkoutSettingsSchema = z.object({
     })
     .default({ flatFee: 0, freeAbove: null, note: '' }),
   cod: z
-    .object({ enabled: z.boolean().default(false), fee: money.default(0), maxOrder: money.nullable().default(null) })
-    .default({ enabled: false, fee: 0, maxOrder: null }),
+    .object({
+      enabled: z.boolean().default(false),
+      fee: money.default(0),
+      maxOrder: money.nullable().default(null),
+      /** Partial COD: the part paid online before dispatch. The rest is collected at the door. */
+      advanceType: z.enum(['NONE', 'PERCENT', 'FIXED']).default('NONE'),
+      advanceValue: money.default(0),
+    })
+    .default({ enabled: false, fee: 0, maxOrder: null, advanceType: 'NONE', advanceValue: 0 })
+    .superRefine((c, ctx) => {
+      if (c.advanceType === 'PERCENT' && (c.advanceValue < 1 || c.advanceValue > 99))
+        ctx.addIssue({ code: 'custom', path: ['advanceValue'], message: 'Use an advance from 1 to 99%' });
+      if (c.advanceType === 'FIXED' && c.advanceValue < 1)
+        ctx.addIssue({ code: 'custom', path: ['advanceValue'], message: 'Enter the advance amount' });
+    }),
   upi: z
     .object({
       enabled: z.boolean().default(false),
@@ -113,14 +126,31 @@ export function publicCheckout(settings: unknown) {
   if (s.razorpay.enabled && s.razorpay.keyId && s.razorpay.keySecretEnc) methods.push('RAZORPAY');
   if (s.upi.enabled && s.upi.vpa) methods.push('UPI');
   if (s.bank.enabled && s.bank.details) methods.push('BANK');
-  if (s.cod.enabled) methods.push('COD');
+  const advanceMethods = [...methods];
+  const advance = s.cod.advanceType !== 'NONE';
+  // An advance needs a way to pay it, so partial COD is offered only beside another method.
+  if (s.cod.enabled && (!advance || advanceMethods.length)) methods.push('COD');
   return {
     enabled: s.enabled && methods.length > 0,
     methods,
     minOrder: s.minOrder,
     shipping: s.shipping,
-    cod: { fee: s.cod.fee, maxOrder: s.cod.maxOrder },
+    cod: {
+      fee: s.cod.fee,
+      maxOrder: s.cod.maxOrder,
+      advanceType: s.cod.advanceType,
+      advanceValue: s.cod.advanceValue,
+      advanceMethods: advance ? advanceMethods : [],
+    },
   };
+}
+
+/** What a COD buyer pays before dispatch on an order worth `total`, in whole rupees. */
+export function codAdvance(settings: unknown, total: number) {
+  const { cod } = stored(settings);
+  if (cod.advanceType === 'NONE' || total <= 0) return 0;
+  const amount = cod.advanceType === 'PERCENT' ? Math.ceil((total * cod.advanceValue) / 100) : cod.advanceValue;
+  return Math.min(amount, total);
 }
 
 export function checkoutDetails(settings: unknown) {

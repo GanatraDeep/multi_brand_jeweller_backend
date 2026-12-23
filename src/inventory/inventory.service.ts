@@ -58,6 +58,38 @@ export class InventoryService {
     await tx.stockMovement.create({ data: { ...c, quantity: -c.quantity } });
   }
 
+  /**
+   * Moves many SKUs in or out at once: a wholesale order can hold thousands. Rows are locked in a fixed order,
+   * so two orders for the last piece can't both succeed and never deadlock. Untracked products are left alone.
+   */
+  async moveMany(
+    tx: Prisma.TransactionClient,
+    direction: 'in' | 'out',
+    lines: { variantId: string; quantity: number }[],
+    common: Omit<StockChange, 'variantId' | 'quantity' | 'unitCost'>,
+  ) {
+    const wanted = new Map<string, number>();
+    for (const l of lines) wanted.set(l.variantId, (wanted.get(l.variantId) ?? 0) + l.quantity);
+    const rows = await tx.$queryRaw<{ id: string; sku: string; stock: number }[]>`
+      SELECT v.id, v.sku, v."stockQuantity" AS stock FROM "ProductVariant" v JOIN "Product" p ON p.id = v."productId"
+      WHERE v.id = ANY(${[...wanted.keys()]}::uuid[]) AND p."trackStock" ORDER BY v.id FOR UPDATE OF v`;
+    if (direction === 'out') {
+      const short = rows.filter((r) => r.stock < wanted.get(r.id)!);
+      if (short.length) {
+        const list = short.slice(0, 5).map((r) => `${r.sku}: ${r.stock} available, ${wanted.get(r.id)} requested`);
+        throw new ConflictException(`Not enough stock for ${list.join('; ')}${short.length > 5 ? `; and ${short.length - 5} more` : ''}`);
+      }
+    }
+    if (!rows.length) return;
+    const sign = direction === 'in' ? 1 : -1;
+    const changes = rows.map((r) => ({ variantId: r.id, quantity: sign * wanted.get(r.id)! }));
+    await tx.$executeRaw`
+      UPDATE "ProductVariant" v SET "stockQuantity" = v."stockQuantity" + d.qty, "updatedAt" = ${new Date()}
+      FROM unnest(${changes.map((c) => c.variantId)}::uuid[], ${changes.map((c) => c.quantity)}::int[]) AS d(id, qty)
+      WHERE v.id = d.id`;
+    await tx.stockMovement.createMany({ data: changes.map((c) => ({ ...common, ...c })) });
+  }
+
   /** Stock list with quantity and value (quantity × product cost price). */
   async stockList(q: { search?: string; categoryId?: string; outOfStock?: boolean; page: number; pageSize: number }) {
     const where: Prisma.ProductVariantWhereInput = {

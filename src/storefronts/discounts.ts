@@ -178,7 +178,7 @@ function check(r: Rule, lines: CartLine[], customer: CustomerContext, shipping: 
 }
 
 /** Splits an amount over the eligible lines by their value; the last line takes the rounding. */
-function allocate(amount: number, lines: CartLine[], eligible: boolean[]) {
+export function allocate(amount: number, lines: CartLine[], eligible: boolean[]) {
   const totals = lines.map((l, i) => (eligible[i] ? l.unitPrice * l.quantity : 0));
   const base = totals.reduce((a, b) => a + b, 0);
   const out = lines.map(() => 0);
