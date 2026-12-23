@@ -29,6 +29,17 @@ export const invoiceTemplateSettingsSchema = z.object({
   showCustomerContact: z.boolean().default(true),
   showSignature: z.boolean().default(true),
   showTerms: z.boolean().default(true),
+  /** A4 and A5: SKUs on each page; long orders run over as many pages as needed. */
+  itemsPerPage: z.number().int().min(5).max(60).default(20),
+  /** Fixed rules such as "No return", as sections the owner writes and orders. */
+  rules: z
+    .array(
+      z.object({ title: z.string().trim().max(60).default(''), text: z.string().max(1000).default(''), show: z.boolean().default(true) }),
+    )
+    .max(10)
+    .default([]),
+  /** Print the rules on every page, or only after the last item. */
+  rulesOn: z.enum(['every', 'last']).default('every'),
 });
 export type InvoiceTemplateSettings = z.infer<typeof invoiceTemplateSettingsSchema>;
 

@@ -19,6 +19,7 @@ import { PrismaModule } from './prisma/prisma.module';
 import { ProductsModule } from './products/products.module';
 import { PurchasesModule } from './purchases/purchases.module';
 import { SalesModule } from './sales/sales.module';
+import { ShippingModule } from './shipping/shipping.module';
 import { StoreModule } from './store/store.module';
 import { StorefrontsModule } from './storefronts/storefronts.module';
 import { UsersModule } from './users/users.module';
@@ -36,6 +37,7 @@ import { UsersModule } from './users/users.module';
     InventoryModule,
     PurchasesModule,
     SalesModule,
+    ShippingModule,
     StoreModule,
     DashboardModule,
     LabelsModule,

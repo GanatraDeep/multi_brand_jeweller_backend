@@ -4,6 +4,7 @@ import { type CompanyScopeValue, companyWhere } from '../common/decorators';
 import { round2 } from '../common/money';
 import { paginate } from '../common/pagination';
 import type { Prisma } from '../generated/prisma/client';
+import { addressText } from '../sales/address';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
 import { ensureBuiltIns } from './invoice-templates.controller';
@@ -77,6 +78,9 @@ const detailInclude = {
       total: true,
       subtotal: true,
       discountTotal: true,
+      shippingTotal: true,
+      isCod: true,
+      orderDiscountAmount: true,
       amountPaid: true,
       paymentStatus: true,
       paymentMethod: true,
@@ -123,7 +127,7 @@ export class InvoicesService {
         phone: cust?.phone ?? null,
         email: cust?.email ?? null,
         gstin: cust?.gstin ?? null,
-        address: cust?.address ?? null,
+        address: cust?.address ?? addressText(sale.shippingAddress),
       };
       const invoice = await tx.invoice.create({
         data: {

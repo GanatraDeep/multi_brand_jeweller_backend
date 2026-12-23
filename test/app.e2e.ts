@@ -46,7 +46,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost","Discount","DiscountRedemption","CustomerCode" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost","Discount","DiscountRedemption","CustomerCode","ShippingTemplate" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -1490,5 +1490,204 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect(counted.body).toMatchObject({ count: range.body.count, items: [] });
     const inStock = await http().get('/admin/labels/items').query({ inStock: 'true' }).set(auth()).expect(200);
     expect(inStock.body.items.every((i: { stock: number }) => i.stock > 0)).toBe(true);
+  });
+
+  it('prices staff orders with line, coupon and order discounts, and collects the rest on delivery', async () => {
+    const company = { 'X-Company-Id': companyId };
+    const made = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Order studs', categoryId, costPrice: 40, listings: [{ storefrontId, price: 200 }], openingStock: [50] })
+      .expect(201);
+    const sku = made.body.sku as string;
+    await http()
+      .post(`/admin/storefronts/${storefrontId}/discounts`)
+      .set(auth())
+      .send({ name: 'Trade', kind: 'COUPON', code: 'TRADE10', type: 'PERCENT', value: 10, usageLimit: 1 })
+      .expect(201);
+    const address = { name: 'Asha', phone: '9825011111', line1: '4 Ring Road', city: 'Surat', state: 'Gujarat', pincode: '395002' };
+    const draft = {
+      storefrontId,
+      items: [
+        { sku, quantity: 5, discountPercent: 10 },
+        { sku, quantity: 1 },
+      ],
+      couponCode: 'trade10',
+      orderDiscount: { type: 'FIXED', value: 90, reason: 'Regular buyer' },
+      shippingCharge: 50,
+    };
+
+    // 1000 − 100 + 200 = 1100, less 10% = 990, less 90 = 900, plus 50 delivery.
+    const quote = await http().post('/admin/sales/quote').set(auth()).set(company).send(draft).expect(200);
+    expect(quote.body).toMatchObject({ subtotal: 1200, discountTotal: 300, orderDiscount: 90, shipping: 50, total: 950 });
+    expect(quote.body.lines[0]).toMatchObject({ name: 'Order studs', stock: 50, listPrice: 200, issue: null });
+    const bad = await http()
+      .post('/admin/sales/quote')
+      .set(auth())
+      .set(company)
+      .send({ items: [{ sku: 'NOPE', quantity: 1 }] })
+      .expect(200);
+    expect(bad.body.lines[0].issue).toContain('Unknown SKU');
+
+    const order = {
+      ...draft,
+      source: 'VIDEO_CALL',
+      customer: { name: 'Asha', phone: '9825011111' },
+      shippingAddress: address,
+      isCod: true,
+      advanceAmount: 200,
+      amountPaid: 200,
+      paymentMethod: 'UPI',
+    };
+    await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set(company)
+      .send({ ...order, amountPaid: 5000 })
+      .expect(400);
+    const sale = await http().post('/admin/sales').set(auth()).set(company).send(order).expect(201);
+    expect(sale.body).toMatchObject({
+      total: '950',
+      discountTotal: '300',
+      orderDiscountAmount: '90',
+      orderDiscountReason: 'Regular buyer',
+      discountCodes: ['TRADE10'],
+      isCod: true,
+      paymentStatus: 'PARTIAL',
+      source: 'VIDEO_CALL',
+    });
+    const lines = sale.body.items.reduce((n: number, i: { lineTotal: string }) => n + Number(i.lineTotal), 0);
+    expect(lines + 50).toBeCloseTo(950, 2);
+    const used = await http().post('/admin/sales').set(auth()).set(company).send(order).expect(400);
+    expect(used.body.message).toBe('This code has been fully used');
+
+    await http()
+      .patch(`/admin/sales/${sale.body.id}`)
+      .set(auth())
+      .set(company)
+      .send({ courier: 'Delhivery', trackingNumber: 'DL123', packageCount: 2, packageWeight: 0.75 })
+      .expect(200);
+
+    const stickers = await http().get('/admin/shipping/stickers').set(auth()).query({ search: 'DL123' }).expect(200);
+    expect(stickers.body.items).toHaveLength(1);
+    expect(stickers.body.items[0]).toMatchObject({
+      collect: 750,
+      pieces: 6,
+      packageWeight: 0.75,
+      to: { city: 'Surat', pincode: '395002' },
+    });
+    await http()
+      .post('/admin/shipping/stickers/printed')
+      .set(auth())
+      .send({ ids: [sale.body.id] })
+      .expect(200);
+    expect((await http().get('/admin/shipping/stickers').set(auth()).query({ search: 'DL123' })).body.total).toBe(0);
+
+    const step = (status: string) => http().patch(`/admin/sales/${sale.body.id}/status`).set(auth()).set(company).send({ status });
+    await step('SHIPPED').expect(200);
+    await step('DELIVERED').expect(200);
+    await step('SHIPPED').expect(409);
+    await step('COMPLETED').expect(200);
+
+    const list = (q: object) => http().get('/admin/sales').set(auth()).set(company).query(q).expect(200);
+    expect((await list({ source: 'VIDEO_CALL' })).body.total).toBe(1);
+    expect((await list({ source: 'OFFLINE' })).body.items.every((x: { source: string }) => x.source === 'ERP')).toBe(true);
+    const summary = await http().get('/admin/sales/summary').set(auth()).set(company).expect(200);
+    expect(summary.body.sources.find((x: { source: string }) => x.source === 'VIDEO_CALL')).toMatchObject({
+      orders: 1,
+      pieces: 6,
+      total: 950,
+    });
+    expect(summary.body.brands[0].bySource.VIDEO_CALL.orders).toBe(1);
+  });
+
+  it('takes a wholesale order of 2,000 SKUs and returns its stock on cancel', async () => {
+    const company = { 'X-Company-Id': companyId };
+    const prisma = app.get(PrismaService);
+    const skus = Array.from({ length: 2000 }, (_, i) => `BULK${String(i).padStart(4, '0')}`);
+    await prisma.product.createMany({ data: skus.map((sku) => ({ sku, name: `Design ${sku}`, categoryId })) });
+    const products = await prisma.product.findMany({ where: { sku: { startsWith: 'BULK' } }, select: { id: true, sku: true } });
+    await prisma.productVariant.createMany({ data: products.map((p) => ({ productId: p.id, sku: p.sku, stockQuantity: 5 })) });
+    const items = skus.map((sku) => ({ sku, quantity: 2, unitPrice: 10.5 }));
+    const sale = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set(company)
+      .send({ items, orderDiscount: { type: 'PERCENT', value: 5 } })
+      .expect(201);
+    expect(sale.body.items).toHaveLength(2000);
+    expect(sale.body.total).toBe('39900');
+    const pieces = () => prisma.productVariant.aggregate({ where: { sku: { startsWith: 'BULK' } }, _sum: { stockQuantity: true } });
+    expect((await pieces())._sum.stockQuantity).toBe(6000);
+    const short = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set(company)
+      .send({ items: items.map((i) => ({ ...i, quantity: 4 })) })
+      .expect(409);
+    expect(short.body.message).toContain('and 1995 more');
+    await http().post(`/admin/sales/${sale.body.id}/cancel`).set(auth()).set(company).send({}).expect(200);
+    expect((await pieces())._sum.stockQuantity).toBe(10000);
+  }, 60_000);
+
+  it('takes an advance online on website COD orders', async () => {
+    const store = { 'X-Storefront-Host': 'fezy.test' };
+    const made = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'COD hoops', categoryId, trackStock: false, listings: [{ storefrontId, price: 1000, moq: 1 }] })
+      .expect(201);
+    const items = [{ sku: made.body.sku, quantity: 1 }];
+    const url = `/admin/storefronts/${storefrontId}/checkout`;
+    const current = (await http().get(url).set(auth()).expect(200)).body;
+    const cod = { enabled: true, fee: 0, maxOrder: null, advanceType: 'PERCENT', advanceValue: 20 };
+    const body = {
+      ...current,
+      shipping: { flatFee: 0, freeAbove: null, note: '' },
+      razorpay: { enabled: true, keyId: 'rzp_test_1' },
+      cod,
+    };
+    await http()
+      .put(url)
+      .set(auth())
+      .send({ ...body, cod: { ...cod, advanceValue: 0 } })
+      .expect(400);
+    await http().put(url).set(auth()).send(body).expect(200);
+    const config = await http().get('/store/config').set(store).expect(200);
+    expect(config.body.checkout.cod).toMatchObject({ advanceType: 'PERCENT', advanceMethods: ['RAZORPAY', 'UPI'] });
+    const quote = await http().post('/store/cart/quote').set(store).send({ items, paymentMethod: 'COD' }).expect(200);
+    expect(quote.body).toMatchObject({ total: 1000, advance: 200, codBalance: 800 });
+
+    const order = {
+      items,
+      paymentMethod: 'COD',
+      contact: { name: 'Mira Rao', email: 'mira@example.com', phone: '9825099999' },
+      address: { line1: '9 Lake View', city: 'Pune', state: 'Maharashtra', pincode: '411001' },
+    };
+    const upi = await http()
+      .post('/store/checkout')
+      .set(store)
+      .send({ ...order, advanceMethod: 'UPI' })
+      .expect(201);
+    expect(upi.body.order).toMatchObject({ paymentMethod: 'COD', payNow: 200, advance: 200, due: 1000 });
+    expect(upi.body.order.pay.upi.link).toContain('am=200.00');
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'order_adv', amount: 20000, currency: 'INR' }), { status: 200 }));
+    const online = await http()
+      .post('/store/checkout')
+      .set(store)
+      .send({ ...order, advanceMethod: 'RAZORPAY' })
+      .expect(201);
+    expect(JSON.parse(String(fetchSpy.mock.calls[0]![1]!.body)).amount).toBe(20000);
+    fetchSpy.mockRestore();
+    const signature = createHmac('sha256', 'rzp-secret').update('order_adv|pay_adv').digest('hex');
+    const paid = await http()
+      .post(`/store/orders/${online.body.order.token}/razorpay`)
+      .set(store)
+      .send({ orderId: 'order_adv', paymentId: 'pay_adv', signature })
+      .expect(200);
+    expect(paid.body).toMatchObject({ paymentStatus: 'PARTIAL', amountPaid: 200, due: 800, payNow: 0, pay: { razorpay: null } });
   });
 });

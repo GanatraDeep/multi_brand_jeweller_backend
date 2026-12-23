@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { round2 } from '../common/money';
 import { PrismaService } from '../prisma/prisma.service';
-import { checkoutDetails, type PayMethod, shippingFor } from '../storefronts/checkout-settings';
+import { checkoutDetails, codAdvance, type PayMethod, shippingFor } from '../storefronts/checkout-settings';
 import { type CartLine, type CustomerContext, priceCart, type Quote, toRule } from '../storefronts/discounts';
 import { presentPrice } from './store-presenter';
 
@@ -106,6 +106,8 @@ export class CartService {
     const q: Quote = priceCart(cartLines, rules, { code: opts.code, customer: opts.customer, shipping: fee });
     const cod = checkoutDetails(sf.settings).cod;
     const codFee = opts.paymentMethod === 'COD' && lines.length ? cod.fee : 0;
+    const total = round2(q.total + codFee);
+    const advance = opts.paymentMethod === 'COD' && lines.length ? codAdvance(sf.settings, total) : 0;
     return {
       lines: lines.map((l, i) => ({
         ...l,
@@ -118,7 +120,10 @@ export class CartService {
       discountTotal: q.discountTotal,
       shipping: q.shipping,
       codFee,
-      total: round2(q.total + codFee),
+      total,
+      /** Partial COD: paid now, and collected on delivery. */
+      advance,
+      codBalance: opts.paymentMethod === 'COD' ? round2(total - advance) : 0,
       coupon: q.coupon,
       hints: q.hints,
     };

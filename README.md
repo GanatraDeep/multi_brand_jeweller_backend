@@ -39,6 +39,9 @@ header, or the request host.
 | Inventory | `/admin/inventory/stock`, `/admin/inventory/movements` | Quantity, value, full movement ledger |
 | Purchases | `/admin/purchases` | Stock in. Needs `X-Company-Id` |
 | Sales | `/admin/sales`, `POST /admin/sales/:id/cancel` | Stock out, refuses overselling. Needs `X-Company-Id` |
+| Order pricing | `POST /admin/sales/quote` | Line, coupon and whole-order discounts without saving anything |
+| Sales by source | `GET /admin/sales/summary` | Website, app, video call, phone, offline; per brand |
+| Shipping stickers | `/admin/shipping/stickers`, `/admin/shipping/templates` | One per parcel of each delivery order; super admin edits designs |
 | Storefront | `/store/config`, `/store/categories`, `/store/products`, `/store/products/:sku` | Public |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
 

@@ -174,7 +174,7 @@ export class ReportsController {
   ) {
     const r = await this.reports.staff(scope, q);
     if (q.format !== 'xlsx') return res.json(r);
-    const steps = ['CREATED', 'PROCESSING', 'VERIFIED', 'PACKED', 'SHIPPED', 'COMPLETED', 'CANCELLED'];
+    const steps = ['CREATED', 'PROCESSING', 'VERIFIED', 'PACKED', 'SHIPPED', 'DELIVERED', 'COMPLETED', 'CANCELLED'];
     return sendXlsx(res, `team-${r.from}-to-${r.to}.xlsx`, [
       {
         sheet: 'Team',

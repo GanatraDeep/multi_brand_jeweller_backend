@@ -5,6 +5,7 @@ import { round2 } from '../common/money';
 import type { Customer, Prisma } from '../generated/prisma/client';
 import { emailLayout, MailService } from '../mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { redeemOffers } from '../sales/order-pricing';
 import { SalesService } from '../sales/sales.service';
 import { checkoutDetails, type PayMethod, publicCheckout, razorpayKeys } from '../storefronts/checkout-settings';
 import { CartService } from './cart.service';
@@ -17,6 +18,8 @@ export const checkoutSchema = z.object({
     .max(100),
   code: z.string().trim().max(30).nullable().optional(),
   paymentMethod: z.enum(['RAZORPAY', 'UPI', 'BANK', 'COD']),
+  /** Partial COD: how the advance is paid. */
+  advanceMethod: z.enum(['RAZORPAY', 'UPI', 'BANK']).optional(),
   contact: z.object({
     name: z.string().trim().min(2).max(80),
     email: z.email().max(120),
@@ -109,14 +112,22 @@ export class CheckoutService {
     if (input.paymentMethod === 'COD' && settings.cod.maxOrder && quote.total > settings.cod.maxOrder)
       throw new BadRequestException(`Cash on delivery is available up to ${inr(settings.cod.maxOrder)}`);
 
+    const isCod = input.paymentMethod === 'COD';
+    const advance = quote.advance;
+    const advanceMethod = advance > 0 ? (input.advanceMethod ?? settings.cod.advanceMethods[0]) : undefined;
+    if (advance > 0 && (!advanceMethod || !settings.cod.advanceMethods.includes(advanceMethod)))
+      throw new BadRequestException('Choose how to pay the advance');
+    /** What is paid now: the whole order, or the advance on a COD order. */
+    const payNow = isCod ? advance : quote.total;
+
     // Online payments: create the Razorpay order first, so a refusal leaves nothing behind.
     const accessToken = randomBytes(18).toString('base64url');
     let razorpay: { keyId: string; orderId: string; amount: number; currency: string } | null = null;
-    if (input.paymentMethod === 'RAZORPAY') {
+    if (input.paymentMethod === 'RAZORPAY' || advanceMethod === 'RAZORPAY') {
       const keys = razorpayKeys(sf.settings);
       if (!keys) throw new BadRequestException('Online payment is not set up');
       const order = await createRazorpayOrder(keys, {
-        amountPaise: Math.round(quote.total * 100),
+        amountPaise: Math.round(payNow * 100),
         receipt: accessToken.slice(0, 40),
         notes: { storefront: sf.name, email },
       });
@@ -160,9 +171,12 @@ export class CheckoutService {
         items: quote.lines.map((l) => ({ sku: l.sku, quantity: l.quantity, unitPrice: l.unitPrice, discount: l.discount })),
         amountPaid: 0,
         paymentMethod: SALE_METHOD[input.paymentMethod],
+        isCod,
+        advanceAmount: advance,
         notes: [
           `Paid by: ${{ RAZORPAY: 'Online (Razorpay)', UPI: 'UPI', BANK: 'Bank transfer', COD: 'Cash on delivery' }[input.paymentMethod]}`,
           ...applied.map((a) => `Offer: ${a.name}${a.code ? ` (${a.code})` : ''} −${inr(a.amount)}`),
+          ...(advance ? [`Advance ${inr(advance)}, ${inr(quote.codBalance)} on delivery`] : []),
           ...(quote.codFee ? [`COD charge ${inr(quote.codFee)}`] : []),
           ...(input.note ? [`Customer note: ${input.note}`] : []),
         ].join('\n'),
@@ -172,21 +186,11 @@ export class CheckoutService {
         shippingAddress: { ...input.address, name: input.contact.name, phone: input.contact.phone } as Prisma.InputJsonValue,
         discountCodes: applied.flatMap((a) => (a.code ? [a.code] : [])),
         accessToken,
+        advanceMethod,
         paymentProvider: razorpay ? 'razorpay' : undefined,
         afterCreate: async (tx, created) => {
           if (razorpay) await tx.sale.update({ where: { id: created.id }, data: { paymentRef: razorpay.orderId } });
-          for (const a of applied) {
-            // Counts the use only while the limit allows it, so two last-minute orders can't both take it.
-            const d = await tx.discount.findUniqueOrThrow({ where: { id: a.id } });
-            const res = await tx.discount.updateMany({
-              where: { id: a.id, ...(d.usageLimit !== null && { usedCount: { lt: d.usageLimit } }) },
-              data: { usedCount: { increment: 1 } },
-            });
-            if (!res.count) throw new ConflictException(`${a.name} has just been fully used`);
-            await tx.discountRedemption.create({
-              data: { discountId: a.id, saleId: created.id, customerId: created.customerId, amount: a.amount },
-            });
-          }
+          await redeemOffers(tx, applied, created);
         },
       },
     );
@@ -212,6 +216,11 @@ export class CheckoutService {
         `Hi ${sale.customer.name}, we have received your order.`,
         ...sale.items.map((i) => `${i.quantity} × ${i.productName}: ${inr(Number(i.lineTotal))}`),
         `Total: ${inr(Number(sale.total))}`,
+        ...(sale.isCod && Number(sale.advanceAmount) > 0
+          ? [
+              `Advance to pay now: ${inr(Number(sale.advanceAmount))}. On delivery: ${inr(Number(sale.total) - Number(sale.advanceAmount))}.`,
+            ]
+          : []),
         "We'll email you again as your order moves along.",
       ],
       footer: `Sent by ${sf.name}.`,
@@ -228,13 +237,18 @@ export class CheckoutService {
     if (!sale) throw new NotFoundException();
     const details = checkoutDetails(sf.settings);
     const due = round2(Number(sale.total) - Number(sale.amountPaid));
-    const method =
-      sale.paymentProvider === 'razorpay'
+    const method = sale.isCod
+      ? 'COD'
+      : sale.paymentProvider === 'razorpay'
         ? 'RAZORPAY'
         : ({ UPI: 'UPI', BANK_TRANSFER: 'BANK', CASH: 'COD' } as Record<string, PayMethod>)[sale.paymentMethod ?? ''];
+    // On a COD order only the advance is paid online; the courier collects the rest.
+    const advanceDue = sale.isCod ? round2(Math.max(0, Math.min(due, Number(sale.advanceAmount) - Number(sale.amountPaid)))) : 0;
+    const payNow = sale.isCod ? advanceDue : due;
+    const payBy = sale.isCod ? (advanceDue > 0 ? (sale.advanceMethod as PayMethod | null) : null) : method;
     const upiLink =
-      method === 'UPI' && details.upi.vpa && due > 0
-        ? `upi://pay?${new URLSearchParams({ pa: details.upi.vpa, pn: details.upi.payeeName || sf.name, am: due.toFixed(2), cu: 'INR', tn: `Order ${sale.number}` })}`
+      payBy === 'UPI' && details.upi.vpa && payNow > 0
+        ? `upi://pay?${new URLSearchParams({ pa: details.upi.vpa, pn: details.upi.payeeName || sf.name, am: payNow.toFixed(2), cu: 'INR', tn: `Order ${sale.number}` })}`
         : null;
     return {
       number: sale.number,
@@ -257,15 +271,19 @@ export class CheckoutService {
       total: Number(sale.total),
       amountPaid: Number(sale.amountPaid),
       due,
+      payNow,
+      advance: Number(sale.advanceAmount),
+      courier: sale.courier,
+      trackingNumber: sale.trackingNumber,
       discountCodes: sale.discountCodes,
       shippingAddress: sale.shippingAddress,
       contact: sale.customer && { name: sale.customer.name, email: sale.customer.email, phone: sale.customer.phone },
       timeline: sale.events.map((e) => ({ status: e.status, at: e.createdAt })),
       pay: {
-        upi: method === 'UPI' ? { vpa: details.upi.vpa, payeeName: details.upi.payeeName || sf.name, link: upiLink } : null,
-        bank: method === 'BANK' ? details.bank.details : null,
+        upi: payBy === 'UPI' ? { vpa: details.upi.vpa, payeeName: details.upi.payeeName || sf.name, link: upiLink } : null,
+        bank: payBy === 'BANK' ? details.bank.details : null,
         razorpay:
-          method === 'RAZORPAY' && due > 0 && sale.status !== 'CANCELLED'
+          payBy === 'RAZORPAY' && payNow > 0 && sale.status !== 'CANCELLED'
             ? { keyId: razorpayKeys(sf.settings)?.keyId ?? null, orderId: sale.paymentRef }
             : null,
       },
@@ -307,7 +325,9 @@ export class CheckoutService {
     const sale = await this.prisma.sale.findUniqueOrThrow({ where: { id: saleId } });
     const due = round2(Number(sale.total) - Number(sale.amountPaid));
     if (due <= 0 || sale.status === 'CANCELLED') return;
-    await this.sales.recordPayment(companyId, saleId, { amount: due, method: 'OTHER', reference: paymentId, notes: 'Razorpay' });
+    // Razorpay was asked for the advance only on a partial COD order.
+    const amount = sale.isCod ? Math.min(due, Number(sale.advanceAmount)) : due;
+    await this.sales.recordPayment(companyId, saleId, { amount, method: 'OTHER', reference: paymentId, notes: 'Razorpay' });
   }
 
   /** A signed-in customer's orders on this brand, newest first. */
