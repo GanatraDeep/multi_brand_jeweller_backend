@@ -238,6 +238,19 @@ describe.skipIf(!dbUrl)('Dues, dashboard and backups', () => {
     await waitFor((await restore(id).expect(201)).body.id);
   });
 
+  it('does not send messages again that were waiting when the backup was made', async () => {
+    const integration = await prisma.integration.create({ data: { name: 'WhatsApp', url: 'http://127.0.0.1:9/' } });
+    const send = (status: 'QUEUED' | 'SENT') =>
+      prisma.integrationDelivery.create({ data: { integrationId: integration.id, event: 'order.created', status, context: {} } });
+    const [waiting, sent] = [await send('QUEUED'), await send('SENT')];
+    const id = await backup({ includeFiles: false });
+    expect(await waitFor((await restore(id).expect(201)).body.id)).toMatchObject({ phase: 'DONE' });
+    const status = async (d: { id: string }) => (await prisma.integrationDelivery.findUniqueOrThrow({ where: { id: d.id } })).status;
+    expect(await status(waiting)).toBe('CANCELLED');
+    expect(await status(sent)).toBe('SENT');
+    await prisma.integration.delete({ where: { id: integration.id } });
+  });
+
   it('covers tables, columns and counters that later versions add', async () => {
     const id = await backup({ includeFiles: false });
     await prisma.$executeRawUnsafe(

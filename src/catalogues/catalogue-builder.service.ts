@@ -2,6 +2,7 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
 import sharp from 'sharp';
+import { maintenance } from '../backup/maintenance';
 import type { Prisma } from '../generated/prisma/client';
 import type { CatalogueFile } from '../integrations/context';
 import { recordEvent } from '../integrations/events';
@@ -44,6 +45,11 @@ export class CatalogueBuilder implements OnApplicationBootstrap, OnModuleDestroy
     await this.running;
   }
 
+  /** A restore or wipeout replaces the data and photos a build reads, so it waits and starts over afterwards. */
+  private get paused() {
+    return this.stopped || maintenance.active;
+  }
+
   /** Builds everything waiting. Calls while one is running join it. */
   tick() {
     this.running ??= this.work()
@@ -55,11 +61,12 @@ export class CatalogueBuilder implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   private async work() {
+    if (this.paused) return;
     if (Date.now() - this.lastCleanUp > 6 * 3_600_000) {
       this.lastCleanUp = Date.now();
       await this.catalogues.cleanUp();
     }
-    while (!this.stopped) {
+    while (!this.paused) {
       const [next] = await this.prisma.$queryRaw<{ id: string }[]>`
         UPDATE "Catalogue" SET "status" = 'BUILDING', "progress" = 0, "startedAt" = now(), "updatedAt" = now()
         WHERE "id" = (
@@ -71,14 +78,14 @@ export class CatalogueBuilder implements OnApplicationBootstrap, OnModuleDestroy
       try {
         await this.build(next.id);
       } catch (e) {
-        if (this.stopped) {
-          // Shutting down for a deploy: the next start picks it up again.
-          await this.prisma.catalogue.updateMany({ where: { id: next.id }, data: { status: 'QUEUED' } });
+        if (this.paused) {
+          // Shutting down for a deploy, or data being replaced: it is picked up again afterwards.
+          await this.prisma.catalogue.updateMany({ where: { id: next.id, status: 'BUILDING' }, data: { status: 'QUEUED' } });
           return;
         }
         this.logger.error(`Catalogue ${next.id} failed: ${(e as Error).stack}`);
         await this.prisma.catalogue.updateMany({
-          where: { id: next.id },
+          where: { id: next.id, status: 'BUILDING' },
           data: { status: 'FAILED', error: (e as Error).message.slice(0, 500) },
         });
       }
@@ -112,7 +119,7 @@ export class CatalogueBuilder implements OnApplicationBootstrap, OnModuleDestroy
     };
     const files: CatalogueFile[] = [];
     for (const [n, part] of parts.entries()) {
-      if (this.stopped) throw new Error('Stopped');
+      if (this.paused) throw new Error('Stopped');
       const suffix = parts.length > 1 ? `-part-${n + 1}-of-${parts.length}` : '';
       const name = `${fileSafe(brand)}-${fileSafe(c.title)}${suffix}.pdf`;
       const path = `${folder}/${name}`;
@@ -161,7 +168,7 @@ export class CatalogueBuilder implements OnApplicationBootstrap, OnModuleDestroy
     let reported = Date.now();
     const worker = async () => {
       while (next < items.length) {
-        if (this.stopped) throw new Error('Stopped');
+        if (this.paused) throw new Error('Stopped');
         const i = next++;
         const url = items[i].imageUrl;
         const thumb = url ? await thumbFor(url) : null;

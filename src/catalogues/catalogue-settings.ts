@@ -21,7 +21,7 @@ export const DEFAULT_MESSAGE =
 export const catalogueSettingsSchema = z.object({
   options: catalogueOptionsSchema.default(catalogueOptionsSchema.parse({})),
   /** Make and send a catalogue by itself when an order reaches this step; null = only by hand. */
-  autoSendAt: z.enum(['CREATED', 'PROCESSING', 'VERIFIED', 'PACKED', 'SHIPPED', 'COMPLETED']).nullable().default(null),
+  autoSendAt: z.enum(['CREATED', 'PROCESSING', 'VERIFIED', 'PACKED', 'SHIPPED', 'DELIVERED', 'COMPLETED']).nullable().default(null),
   /** The words sent with a catalogue; may use {{placeholders}}. */
   message: z.string().trim().min(1).max(1000).default(DEFAULT_MESSAGE),
   /** Larger catalogues are split into several PDFs. WhatsApp's own limit is 100 MB. */

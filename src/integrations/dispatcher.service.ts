@@ -1,9 +1,11 @@
 import { Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
+import { maintenance } from '../backup/maintenance';
 import { readCatalogueSettings } from '../catalogues/catalogue-settings';
 import { CataloguesService } from '../catalogues/catalogues.service';
-import type { Integration, IntegrationEvent, Prisma } from '../generated/prisma/client';
+import type { Integration, IntegrationEvent, Prisma, SaleSource } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ORDER_FLOW } from '../sales/sales.service';
+import { sourceGroup } from '../sales/sources';
 import { buildContext } from './context';
 import type { EventName, EventPayload } from './events';
 import { attempt, logFields } from './integrations.service';
@@ -20,6 +22,7 @@ const BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000, 7_200_000, 21_600_000, 
 
 interface Filters {
   storefrontIds?: string[];
+  /** Source groups, as shown on orders: OFFLINE also covers ERP and MANUAL. */
   sources?: string[];
   statuses?: string[];
 }
@@ -51,6 +54,11 @@ export class Dispatcher implements OnApplicationBootstrap, OnModuleDestroy {
     await Promise.all(this.lanes.values());
   }
 
+  /** Nothing may be sent or written while a restore or wipeout replaces the data. */
+  private get paused() {
+    return this.stopped || maintenance.active;
+  }
+
   /** Handles new events and starts whatever is due. A slow API only holds up its own deliveries. */
   tick() {
     this.running ??= this.work()
@@ -69,6 +77,7 @@ export class Dispatcher implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   private async work() {
+    if (this.paused) return;
     if (Date.now() - this.lastCleanUp > 6 * 3_600_000) {
       this.lastCleanUp = Date.now();
       await this.prisma.integrationDelivery.deleteMany({
@@ -83,8 +92,8 @@ export class Dispatcher implements OnApplicationBootstrap, OnModuleDestroy {
         finishedAt: new Date(),
       },
     });
-    while (!this.stopped && (await this.takeEvent()));
-    if (this.stopped) return;
+    while (!this.paused && (await this.takeEvent()));
+    if (this.paused) return;
     const due = await this.prisma.integrationDelivery.findMany({
       where: { status: { in: ['QUEUED', 'RETRYING'] }, nextAttemptAt: { lte: new Date() }, integration: { isActive: true } },
       distinct: ['integrationId'],
@@ -173,7 +182,7 @@ export class Dispatcher implements OnApplicationBootstrap, OnModuleDestroy {
   // ───── Sending ─────
 
   private async runLane(integrationId: string) {
-    while (!this.stopped) {
+    while (!this.paused) {
       const integration = await this.prisma.integration.findUnique({ where: { id: integrationId } });
       if (!integration?.isActive) return;
       if (integration.ratePerMinute) {
@@ -222,5 +231,9 @@ export class Dispatcher implements OnApplicationBootstrap, OnModuleDestroy {
 
 function matches(f: Filters, b: { storefrontId: string | null; source: string | null; status: string | null }) {
   const allowed = (list: string[] | undefined, value: string | null) => !list?.length || (value !== null && list.includes(value));
-  return allowed(f.storefrontIds, b.storefrontId) && allowed(f.sources, b.source) && allowed(f.statuses, b.status);
+  return (
+    allowed(f.storefrontIds, b.storefrontId) &&
+    allowed(f.sources, b.source && sourceGroup(b.source as SaleSource)) &&
+    allowed(f.statuses, b.status)
+  );
 }

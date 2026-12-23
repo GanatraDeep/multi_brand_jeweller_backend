@@ -60,10 +60,10 @@ async function main() {
   }
 
   for (const c of categories) {
-    await prisma.category.upsert({
-      where: { slug: c.slug },
-      update: {},
-      create: {
+    // Someone may have replaced a starter category with their own that uses the same SKU prefix.
+    if (await prisma.category.count({ where: { OR: [{ slug: c.slug }, { skuPrefix: c.skuPrefix }] } })) continue;
+    await prisma.category.create({
+      data: {
         name: c.name,
         slug: c.slug,
         skuPrefix: c.skuPrefix,
@@ -71,7 +71,7 @@ async function main() {
       },
     });
   }
-  console.log(`Seeded ${brands.length} brands and ${categories.length} categories`);
+  console.log(`Brands and starter categories are in place`);
 }
 
 main()

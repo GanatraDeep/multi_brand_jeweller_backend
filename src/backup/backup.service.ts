@@ -20,7 +20,7 @@ import { emailLayout, MailService } from '../mail/mail.service';
 import { uploadDir } from '../media/media.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { BackupFileError, readBackupHead, readBackupLines, writeBackupFile } from './backup-file';
-import { appliedMigrations, countRows, listTables, readRows, replaceAllRows, withClient } from './database-copy';
+import { appliedMigrations, countRows, dropUnsentMessages, listTables, readRows, replaceAllRows, withClient } from './database-copy';
 import { maintenance } from './maintenance';
 
 /** Outside the uploads folder, which is served publicly. */
@@ -524,6 +524,8 @@ export class BackupService implements OnModuleInit {
           job.percent = Math.min(99, Math.floor((done / Math.max(1, total)) * 100));
         }
         await saveFile();
+        await insert.flush();
+        await dropUnsentMessages(db);
       }),
     );
   }

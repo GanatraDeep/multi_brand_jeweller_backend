@@ -143,6 +143,18 @@ export async function replaceAllRows(db: Client, load: (insert: RowInserter) => 
   }
 }
 
+/**
+ * Messages that were still waiting when a backup was made are old news once it is restored, and may have gone
+ * out since. They are closed instead of sent; staff can send one again from the delivery log.
+ */
+export async function dropUnsentMessages(db: Client) {
+  await db.query(`DELETE FROM "IntegrationEvent"`);
+  await db.query(
+    `UPDATE "IntegrationDelivery" SET "status" = 'CANCELLED', "finishedAt" = now(), "error" = 'Not sent: it was waiting when this backup was made.'
+     WHERE "status" IN ('QUEUED', 'RETRYING', 'SENDING')`,
+  );
+}
+
 /** Auto-increment columns continue after the highest loaded value. */
 async function resetSequences(db: Client, tables: TableInfo[]) {
   const { rows } = await db.query<{ table: string; column: string; sequence: string }>(

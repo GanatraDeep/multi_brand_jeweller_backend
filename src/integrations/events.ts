@@ -15,7 +15,7 @@ export const EVENTS = {
   'order.created': { label: 'Order placed', description: 'From the ERP, phone or a website.', about: ['order', 'customer'] },
   'order.status_changed': {
     label: 'Order moved to a new step',
-    description: 'Processing, verified, packed, shipped or completed.',
+    description: 'Processing, verified, packed, shipped, delivered or completed.',
     about: ['order', 'customer'],
   },
   'order.cancelled': {

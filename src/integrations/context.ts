@@ -24,6 +24,7 @@ const STATUS_LABEL: Record<string, string> = {
   VERIFIED: 'Verified',
   PACKED: 'Packed',
   SHIPPED: 'Shipped',
+  DELIVERED: 'Delivered',
   COMPLETED: 'Completed',
   CANCELLED: 'Cancelled',
 };
