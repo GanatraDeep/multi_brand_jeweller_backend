@@ -1,0 +1,21 @@
+/**
+ * Permission keys assigned per user per company (Membership.permissions).
+ * Super admins and company admins pass every check for their scope.
+ */
+export const PERMISSIONS = {
+  productsRead: 'products.read',
+  productsWrite: 'products.write',
+  pricesWrite: 'prices.write',
+  inventoryRead: 'inventory.read',
+  purchasesRead: 'purchases.read',
+  purchasesWrite: 'purchases.write',
+  salesRead: 'sales.read',
+  salesWrite: 'sales.write',
+  usersManage: 'users.manage',
+  /** Employees, attendance and pay. */
+  hrManage: 'hr.manage',
+} as const;
+
+export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
+
+export const ALL_PERMISSIONS: Permission[] = Object.values(PERMISSIONS);

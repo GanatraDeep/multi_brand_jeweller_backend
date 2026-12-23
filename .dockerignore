@@ -1,0 +1,12 @@
+node_modules
+dist
+uploads
+backups
+coverage
+.env
+.env.*
+.git
+.github
+deploy
+src/generated
+*.md

@@ -1,0 +1,1266 @@
+// Central data model for the multi-brand jewellery ERP.
+// Products and stock are global; everything brand-specific hangs off StorefrontProduct.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────── Companies & storefronts ─────────────────────────
+
+/// A legal business entity (GSTIN, invoice series). One company can run several storefronts.
+model Company {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  slug          String   @unique
+  legalName     String?
+  gstin         String?
+  email         String?
+  phone         String?
+  address       String?
+  invoicePrefix String   @default("INV")
+  /// State for GST place of supply, e.g. "Gujarat". Invoices to another state use IGST.
+  state         String?
+  /// GST % included in selling prices (3 for imitation jewellery); 0 issues a bill of supply.
+  gstRate       Decimal  @default(3) @db.Decimal(5, 2)
+  /// Printed on invoices: bank account, UPI id.
+  bankDetails   String?
+  invoiceTerms  String?
+  /// HSN code printed on invoice lines (7117: imitation jewellery).
+  hsnCode       String   @default("7117")
+  /// How tax works for this company: { scheme: GST | CUSTOM | NONE, registrationLabel, documentTitle, components: [{ name, rate }] }.
+  /// GST uses gstRate and splits into CGST + SGST or IGST; CUSTOM applies each component (e.g. VAT 5%) to the taxable value.
+  taxConfig     Json     @default("{}")
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  storefronts Storefront[]
+  memberships Membership[]
+  suppliers   Supplier[]
+  customers   Customer[]
+  purchases   Purchase[]
+  sales       Sale[]
+  payments    Payment[]
+  invoices    Invoice[]
+  employees   Employee[]
+  payrollRuns PayrollRun[]
+}
+
+enum BusinessModel {
+  B2B_WHOLESALE
+  B2B_SEMI_WHOLESALE
+  D2C
+}
+
+enum PriceDisplay {
+  ACTUAL_AND_DISCOUNTED
+  DISCOUNTED_ONLY
+  ACTUAL_ONLY
+}
+
+/// A customer-facing brand. Adding a brand = adding a row here, no code change.
+model Storefront {
+  id                String        @id @default(uuid()) @db.Uuid
+  companyId         String        @db.Uuid
+  name              String
+  slug              String        @unique
+  businessModel     BusinessModel
+  priceDisplay      PriceDisplay  @default(ACTUAL_AND_DISCOUNTED)
+  defaultMoq        Int           @default(1)
+  /// Branding: logo, colours, fonts, layout variant, homepage sections.
+  theme             Json          @default("{}")
+  /// Commerce and channel settings: payment methods, shipping, SEO, email sender, WhatsApp number.
+  settings          Json          @default("{}")
+  isActive          Boolean       @default(true)
+  /// Invoice layout for this brand's orders; null uses the default template.
+  invoiceTemplateId String?       @db.Uuid
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  company         Company             @relation(fields: [companyId], references: [id])
+  invoiceTemplate InvoiceTemplate?    @relation(fields: [invoiceTemplateId], references: [id], onDelete: SetNull)
+  domains         StorefrontDomain[]
+  products        StorefrontProduct[]
+  customers       Customer[]
+  sales           Sale[]
+  pages           StorePage[]
+  posts           BlogPost[]
+  discounts       Discount[]
+  customerCodes   CustomerCode[]
+
+  @@index([companyId])
+}
+
+model StorefrontDomain {
+  id           String   @id @default(uuid()) @db.Uuid
+  storefrontId String   @db.Uuid
+  hostname     String   @unique
+  isPrimary    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  storefront Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+
+  @@index([storefrontId])
+}
+
+// ───────────────────────── Staff & permissions ─────────────────────────
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  passwordHash String
+  name         String
+  phone        String?
+  /// Profile photo shown in the admin panel.
+  avatarUrl    String?
+  isSuperAdmin Boolean  @default(false)
+  isActive     Boolean  @default(true)
+  /// Personal settings such as the sidebar layout (see auth.controller.ts preferencesSchema).
+  preferences  Json     @default("{}")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships        Membership[]
+  stockMovements     StockMovement[]
+  purchasesCreated   Purchase[]        @relation("PurchaseCreatedBy")
+  salesCreated       Sale[]            @relation("SaleCreatedBy")
+  salesAsSalesPerson Sale[]            @relation("SaleSalesPerson")
+  saleEvents         SaleEvent[]
+  approvalsRequested ApprovalRequest[] @relation("ApprovalRequestedBy")
+  approvalsDecided   ApprovalRequest[] @relation("ApprovalDecidedBy")
+  invoicesCreated    Invoice[]
+  employee           Employee?
+  attendanceMarked   Attendance[]
+  oneTimeCodes       OneTimeCode[]
+}
+
+/// A user's access to one company, with per-user permission keys (see src/common/permissions.ts).
+model Membership {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @db.Uuid
+  companyId      String   @db.Uuid
+  isCompanyAdmin Boolean  @default(false)
+  /// A role's permissions apply on top of these extra, per-member permissions.
+  roleId         String?  @db.Uuid
+  permissions    String[]
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role    Role?   @relation(fields: [roleId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, companyId])
+}
+
+/// A named set of permissions, e.g. "Sales", assigned to members per company. Editing a role updates everyone who has it.
+model Role {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String       @unique
+  description String?
+  permissions String[]
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  memberships Membership[]
+}
+
+// ───────────────────────── Catalogue ─────────────────────────
+
+model Category {
+  id             String   @id @default(uuid()) @db.Uuid
+  name           String
+  slug           String   @unique
+  /// e.g. "RG" → RG001, RG002…
+  skuPrefix      String   @unique
+  skuPadding     Int      @default(3)
+  nextSkuNumber  Int      @default(1)
+  /// Cover image for the category (shown on storefronts and in the admin).
+  imageUrl       String?
+  isActive       Boolean  @default(true)
+  /// Default for new products: one SKU and stock count per variation (true), or one SKU for the product with
+  /// the variations offered as options (false).
+  stockByVariant Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  attributes CategoryAttribute[]
+  products   Product[]
+}
+
+/// Variation available for a category, e.g. Ring → Size, Color, Finish.
+model CategoryAttribute {
+  id         String   @id @default(uuid()) @db.Uuid
+  categoryId String   @db.Uuid
+  name       String
+  /// Allowed values; empty = free text.
+  values     String[]
+  sortOrder  Int      @default(0)
+
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryId, name])
+}
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+model Product {
+  id          String        @id @default(uuid()) @db.Uuid
+  sku         String        @unique
+  name        String
+  description String?
+  categoryId  String        @db.Uuid
+  status      ProductStatus @default(ACTIVE)
+  /// Default purchase cost per piece.
+  costPrice   Decimal       @default(0) @db.Decimal(12, 2)
+  /// Weight of one piece in grams.
+  weightGrams Decimal?      @db.Decimal(10, 3)
+  /// Off for made-to-order or unlimited items: sales never check or reduce stock.
+  trackStock  Boolean       @default(true)
+  /// Variation choices when stock is not kept per variation, e.g. {"Size": ["6", "7"], "Color": ["Gold"]}.
+  options     Json          @default("{}")
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  category    Category            @relation(fields: [categoryId], references: [id])
+  variants    ProductVariant[]
+  images      ProductImage[]
+  storefronts StorefrontProduct[]
+
+  @@index([categoryId])
+  @@index([name])
+}
+
+/// Sellable unit. Every product has at least one variant; stock is tracked per variant.
+model ProductVariant {
+  id            String   @id @default(uuid()) @db.Uuid
+  productId     String   @db.Uuid
+  sku           String   @unique
+  /// e.g. {"Size": "8", "Color": "Gold"}
+  attributes    Json     @default("{}")
+  /// Cached on-hand quantity; always changed together with a StockMovement row.
+  stockQuantity Int      @default(0)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  product        Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  stockMovements StockMovement[]
+  purchaseItems  PurchaseItem[]
+  saleItems      SaleItem[]
+
+  @@index([productId])
+}
+
+model ProductImage {
+  id         String   @id @default(uuid()) @db.Uuid
+  productId  String   @db.Uuid
+  url        String
+  storageKey String?
+  alt        String?
+  sortOrder  Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+}
+
+/// Brand-specific listing of a product: own price, discount, MOQ and image selection.
+model StorefrontProduct {
+  id              String   @id @default(uuid()) @db.Uuid
+  storefrontId    String   @db.Uuid
+  productId       String   @db.Uuid
+  /// Actual (list) price on this storefront.
+  price           Decimal  @db.Decimal(12, 2)
+  discountPercent Decimal  @default(0) @db.Decimal(5, 2)
+  /// Overrides Storefront.defaultMoq when set.
+  moq             Int?
+  isVisible       Boolean  @default(true)
+  /// Ordered ProductImage ids to show on this storefront; empty = all images.
+  imageIds        String[]
+  randomizeImages Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  storefront Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  product    Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([storefrontId, productId])
+  @@index([productId])
+}
+
+// ───────────────────────── Inventory ─────────────────────────
+
+enum StockMovementType {
+  PURCHASE
+  SALE
+  SALE_CANCELLED
+  RETURN
+  ADJUSTMENT
+}
+
+/// Append-only ledger of every stock change. Positive = in, negative = out.
+model StockMovement {
+  id          String            @id @default(uuid()) @db.Uuid
+  variantId   String            @db.Uuid
+  type        StockMovementType
+  quantity    Int
+  unitCost    Decimal?          @db.Decimal(12, 2)
+  purchaseId  String?           @db.Uuid
+  saleId      String?           @db.Uuid
+  note        String?
+  createdById String?           @db.Uuid
+  createdAt   DateTime          @default(now())
+
+  variant   ProductVariant @relation(fields: [variantId], references: [id])
+  createdBy User?          @relation(fields: [createdById], references: [id])
+
+  @@index([variantId, createdAt])
+  @@index([createdAt])
+}
+
+// ───────────────────────── Parties ─────────────────────────
+
+model Supplier {
+  id        String   @id @default(uuid()) @db.Uuid
+  /// Null for suppliers shared by every company (central purchasing).
+  companyId String?  @db.Uuid
+  name      String
+  phone     String?
+  email     String?
+  gstin     String?
+  address   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company   Company?   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  purchases Purchase[]
+
+  @@index([companyId])
+}
+
+enum CustomerType {
+  B2B
+  D2C
+}
+
+model Customer {
+  id           String       @id @default(uuid()) @db.Uuid
+  companyId    String       @db.Uuid
+  /// Set when the customer registered on a storefront.
+  storefrontId String?      @db.Uuid
+  type         CustomerType @default(D2C)
+  name         String
+  phone        String?
+  email        String?
+  gstin        String?
+  address      String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  company     Company              @relation(fields: [companyId], references: [id])
+  storefront  Storefront?          @relation(fields: [storefrontId], references: [id])
+  sales       Sale[]
+  redemptions DiscountRedemption[]
+
+  @@index([companyId])
+  @@index([phone])
+  @@index([storefrontId, email])
+}
+
+// ───────────────────────── Purchases & sales ─────────────────────────
+
+enum PaymentStatus {
+  PAID
+  PARTIAL
+  PENDING
+  ON_HOLD
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  CARD
+  CREDIT
+  OTHER
+}
+
+model Purchase {
+  id            String         @id @default(uuid()) @db.Uuid
+  /// Null for a central purchase: stock is shared, so a bill only needs a company when it belongs in that company's books.
+  companyId     String?        @db.Uuid
+  number        String
+  supplierId    String?        @db.Uuid
+  purchaseDate  DateTime       @default(now())
+  subtotal      Decimal        @db.Decimal(12, 2)
+  total         Decimal        @db.Decimal(12, 2)
+  amountPaid    Decimal        @default(0) @db.Decimal(12, 2)
+  paymentStatus PaymentStatus  @default(PENDING)
+  paymentMethod PaymentMethod?
+  notes         String?
+  createdById   String         @db.Uuid
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  company   Company?       @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  supplier  Supplier?      @relation(fields: [supplierId], references: [id])
+  createdBy User           @relation("PurchaseCreatedBy", fields: [createdById], references: [id])
+  items     PurchaseItem[]
+  payments  Payment[]
+
+  /// Company bills are numbered PUR-00001 per company; central bills CPUR-00001 from their own counter.
+  @@unique([companyId, number])
+  @@index([purchaseDate])
+}
+
+model PurchaseItem {
+  id         String  @id @default(uuid()) @db.Uuid
+  purchaseId String  @db.Uuid
+  variantId  String  @db.Uuid
+  quantity   Int
+  unitCost   Decimal @db.Decimal(12, 2)
+  lineTotal  Decimal @db.Decimal(12, 2)
+  /// As entered on the bill: the base brand's sale price, and grams per piece.
+  salePrice   Decimal? @db.Decimal(12, 2)
+  weightGrams Decimal? @db.Decimal(10, 3)
+
+  purchase Purchase       @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  variant  ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@index([purchaseId])
+}
+
+enum SaleSource {
+  ERP
+  WEBSITE
+  /// The brand's own app.
+  DESKTOP_APP
+  PHONE
+  /// Older staff entries; counted as offline with ERP.
+  MANUAL
+  VIDEO_CALL
+  OFFLINE
+}
+
+enum SaleStatus {
+  CREATED
+  PROCESSING
+  VERIFIED
+  PACKED
+  SHIPPED
+  DELIVERED
+  COMPLETED
+  CANCELLED
+}
+
+/// A sales order from any source. Stock leaves inventory when the sale is created.
+model Sale {
+  id                  String         @id @default(uuid()) @db.Uuid
+  companyId           String         @db.Uuid
+  storefrontId        String?        @db.Uuid
+  number              String
+  source              SaleSource
+  status              SaleStatus     @default(CREATED)
+  customerId          String?        @db.Uuid
+  saleDate            DateTime       @default(now())
+  subtotal            Decimal        @db.Decimal(12, 2)
+  discountTotal       Decimal        @default(0) @db.Decimal(12, 2)
+  total               Decimal        @db.Decimal(12, 2)
+  amountPaid          Decimal        @default(0) @db.Decimal(12, 2)
+  paymentStatus       PaymentStatus  @default(PENDING)
+  paymentMethod       PaymentMethod?
+  notes               String?
+  /// Website orders: delivery charge, delivery address, codes used and the online payment.
+  shippingTotal       Decimal        @default(0) @db.Decimal(12, 2)
+  shippingAddress     Json?
+  discountCodes       String[]       @default([])
+  /// Secret for the customer's order page link.
+  accessToken         String?        @unique
+  /// e.g. "razorpay", with the provider's order id.
+  paymentProvider     String?
+  paymentRef          String?
+  /// Discount staff gave on the whole order. Its amount is spread over the item lines, so line totals add up.
+  orderDiscountType   DiscountType?
+  orderDiscountValue  Decimal?       @db.Decimal(12, 2)
+  orderDiscountAmount Decimal        @default(0) @db.Decimal(12, 2)
+  orderDiscountReason String?
+  /// Cash on delivery: whatever is not paid in advance is collected at the door.
+  isCod               Boolean        @default(false)
+  /// The part of a COD order the buyer pays before dispatch.
+  advanceAmount       Decimal        @default(0) @db.Decimal(12, 2)
+  /// How a website buyer chose to pay the advance: RAZORPAY, UPI or BANK.
+  advanceMethod       String?
+  courier             String?
+  trackingNumber      String?
+  packageCount        Int            @default(1)
+  /// Kilograms, for the shipping sticker.
+  packageWeight       Decimal?       @db.Decimal(8, 3)
+  stickerPrintedAt    DateTime?
+  salesPersonId       String?        @db.Uuid
+  /// Null for orders placed on a website.
+  createdById         String?        @db.Uuid
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  company     Company              @relation(fields: [companyId], references: [id])
+  storefront  Storefront?          @relation(fields: [storefrontId], references: [id])
+  customer    Customer?            @relation(fields: [customerId], references: [id])
+  salesPerson User?                @relation("SaleSalesPerson", fields: [salesPersonId], references: [id])
+  createdBy   User?                @relation("SaleCreatedBy", fields: [createdById], references: [id])
+  items       SaleItem[]
+  payments    Payment[]
+  events      SaleEvent[]
+  invoice     Invoice?
+  redemptions DiscountRedemption[]
+
+  @@unique([companyId, number])
+  @@index([saleDate])
+  @@index([storefrontId])
+}
+
+/// Who moved an order to each status and when (processed, verified, packed, shipped…), for accountability (PRD §12).
+model SaleEvent {
+  id        String     @id @default(uuid()) @db.Uuid
+  saleId    String     @db.Uuid
+  status    SaleStatus
+  userId    String?    @db.Uuid
+  note      String?
+  createdAt DateTime   @default(now())
+
+  sale Sale  @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([saleId, createdAt])
+}
+
+model SaleItem {
+  id          String  @id @default(uuid()) @db.Uuid
+  saleId      String  @db.Uuid
+  variantId   String  @db.Uuid
+  /// Snapshots so the order never changes when the product does.
+  sku         String
+  productName String
+  quantity    Int
+  unitPrice   Decimal @db.Decimal(12, 2)
+  discount    Decimal @default(0) @db.Decimal(12, 2)
+  lineTotal   Decimal @db.Decimal(12, 2)
+
+  sale    Sale           @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@index([saleId])
+}
+
+model Payment {
+  id         String        @id @default(uuid()) @db.Uuid
+  /// Null for payments on central purchases.
+  companyId  String?       @db.Uuid
+  saleId     String?       @db.Uuid
+  purchaseId String?       @db.Uuid
+  amount     Decimal       @db.Decimal(12, 2)
+  method     PaymentMethod
+  paidAt     DateTime      @default(now())
+  reference  String?
+  notes      String?
+  createdAt  DateTime      @default(now())
+
+  company  Company?  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  sale     Sale?     @relation(fields: [saleId], references: [id])
+  purchase Purchase? @relation(fields: [purchaseId], references: [id])
+
+  @@index([paidAt])
+}
+
+/// Gap-free document numbers per company and type (e.g. sale:<companyId> → 1042).
+model Counter {
+  key   String @id
+  value Int    @default(0)
+}
+
+/// Barcode label designs. The owner chooses the fields, their order and the label size;
+/// staff print with the default template unless they pick another.
+model LabelTemplate {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  /// { widthMm, heightMm, sheet, columns, paddingMm, align, priceStorefrontId, fields: [...] }
+  config    Json
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Shipping sticker designs. A template can be tied to brands; the default covers the rest.
+model ShippingTemplate {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  /// Paper size and ordered blocks (see src/shipping/shipping-config.ts).
+  config        Json
+  storefrontIds String[] @default([])
+  isDefault     Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// ───────────────────────── Approvals ─────────────────────────
+
+enum ApprovalAudience {
+  ALL_STAFF
+  ROLES
+  USERS
+}
+
+/// "This action needs the owner's approval when done by …". One rule per action.
+model ApprovalRule {
+  id        String           @id @default(uuid()) @db.Uuid
+  action    String           @unique
+  appliesTo ApprovalAudience @default(ALL_STAFF)
+  roleIds   String[]
+  userIds   String[]
+  isActive  Boolean          @default(true)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+  FAILED
+}
+
+/// A held change: applied exactly as requested once a super admin approves it.
+model ApprovalRequest {
+  id            String         @id @default(uuid()) @db.Uuid
+  action        String
+  targetId      String?
+  summary       String
+  payload       Json
+  status        ApprovalStatus @default(PENDING)
+  requestedById String         @db.Uuid
+  decidedById   String?        @db.Uuid
+  decidedAt     DateTime?
+  decisionNote  String?
+  error         String?
+  createdAt     DateTime       @default(now())
+
+  requestedBy User  @relation("ApprovalRequestedBy", fields: [requestedById], references: [id])
+  decidedBy   User? @relation("ApprovalDecidedBy", fields: [decidedById], references: [id])
+
+  @@index([status, createdAt])
+  @@index([requestedById])
+}
+
+// ───────────────────────── Invoices ─────────────────────────
+
+/// A tax invoice raised from an order. Amounts are GST-inclusive selling prices split into taxable value and tax.
+model Invoice {
+  id            String   @id @default(uuid()) @db.Uuid
+  companyId     String   @db.Uuid
+  saleId        String   @unique @db.Uuid
+  /// e.g. INV/26-27/00001, numbered per company per financial year.
+  number        String
+  invoiceDate   DateTime @default(now())
+  /// Snapshots so a printed invoice never changes when the company or customer does.
+  seller        Json
+  billTo        Json
+  placeOfSupply String?
+  interState    Boolean  @default(false)
+  taxRate       Decimal  @db.Decimal(5, 2)
+  taxableValue  Decimal  @db.Decimal(12, 2)
+  cgst          Decimal  @default(0) @db.Decimal(12, 2)
+  sgst          Decimal  @default(0) @db.Decimal(12, 2)
+  igst          Decimal  @default(0) @db.Decimal(12, 2)
+  /// Every tax line as printed: [{ name, rate, amount }] (CGST/SGST/IGST for GST, or e.g. VAT).
+  taxes         Json     @default("[]")
+  /// "Tax invoice", "Bill of supply", "VAT invoice"…
+  title         String   @default("Tax invoice")
+  total         Decimal  @db.Decimal(12, 2)
+  onHold        Boolean  @default(false)
+  notes         String?
+  createdById   String   @db.Uuid
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  company   Company @relation(fields: [companyId], references: [id])
+  sale      Sale    @relation(fields: [saleId], references: [id])
+  createdBy User    @relation(fields: [createdById], references: [id])
+
+  @@unique([companyId, number])
+  @@index([invoiceDate])
+}
+
+// ───────────────────────── People & attendance ─────────────────────────
+
+enum EmployeeStatus {
+  ACTIVE
+  INACTIVE
+}
+
+/// Anyone on the payroll, with or without a login. `userId` links a team member's account.
+model Employee {
+  id            String         @id @default(uuid()) @db.Uuid
+  code          String         @unique
+  name          String
+  companyId     String         @db.Uuid
+  userId        String?        @unique @db.Uuid
+  department    String?
+  designation   String?
+  managerId     String?        @db.Uuid
+  phone         String?
+  email         String?
+  joinedOn      DateTime?      @db.Date
+  monthlySalary Decimal        @default(0) @db.Decimal(12, 2)
+  allowances    Decimal        @default(0) @db.Decimal(12, 2)
+  deductions    Decimal        @default(0) @db.Decimal(12, 2)
+  bankDetails   String?
+  /// How this person is paid: basis and rates, extra pay lines, PF/ESI/tax choices (see src/payroll/pay-profile.ts).
+  payProfile    Json           @default("{}")
+  status        EmployeeStatus @default(ACTIVE)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  company    Company           @relation(fields: [companyId], references: [id])
+  user       User?             @relation(fields: [userId], references: [id])
+  manager    Employee?         @relation("EmployeeManager", fields: [managerId], references: [id])
+  reports    Employee[]        @relation("EmployeeManager")
+  attendance Attendance[]
+  punches    AttendancePunch[]
+  advances   SalaryAdvance[]
+  drafts     PayslipDraft[]
+  payslips   Payslip[]
+
+  @@index([companyId])
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  HALF_DAY
+  PAID_LEAVE
+  UNPAID_LEAVE
+  HOLIDAY
+  WEEK_OFF
+}
+
+/// One row per employee per day. `source` is "manual" or "punch", with room for biometric devices later.
+model Attendance {
+  id              String           @id @default(uuid()) @db.Uuid
+  employeeId      String           @db.Uuid
+  date            DateTime         @db.Date
+  status          AttendanceStatus
+  inTime          String?
+  outTime         String?
+  note            String?
+  source          String           @default("manual")
+  /// Set when several punch pairs were added up; null works it out from the in and out times.
+  workedMinutes   Int?
+  /// Overtime approved by hand; null works it out from the hours worked.
+  overtimeMinutes Int?
+  markedById      String?          @db.Uuid
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  markedBy User?    @relation(fields: [markedById], references: [id])
+
+  @@unique([employeeId, date])
+  @@index([date])
+}
+
+enum PunchKind {
+  IN
+  OUT
+}
+
+/// Every punch as it happened. The day's Attendance row holds the first in and last out.
+model AttendancePunch {
+  id         String    @id @default(uuid()) @db.Uuid
+  employeeId String    @db.Uuid
+  /// The working day it counts for: a night shift's OUT belongs to the day it started.
+  date       DateTime  @db.Date
+  kind       PunchKind
+  at         DateTime  @default(now())
+  /// Who pressed the button: the employee or the office.
+  by         String?
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, at])
+}
+
+// ───────────────────────── Payroll ─────────────────────────
+
+enum AdvanceKind {
+  ADVANCE
+  LOAN
+  /// Something the employee owes, with no money paid out (goods taken, damage, a shortage).
+  DUE
+}
+
+/// Money an employee has to pay back, recovered from their salary in instalments.
+model SalaryAdvance {
+  id         String         @id @default(uuid()) @db.Uuid
+  employeeId String         @db.Uuid
+  kind       AdvanceKind    @default(ADVANCE)
+  date       DateTime       @db.Date
+  amount     Decimal        @db.Decimal(12, 2)
+  /// Recovered per month; null takes the whole balance from the next salary.
+  instalment Decimal?       @db.Decimal(12, 2)
+  /// First salary month it is recovered from, e.g. "2026-12".
+  startMonth String
+  method     PaymentMethod?
+  reference  String?
+  note       String?
+  createdBy  String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  employee   Employee          @relation(fields: [employeeId], references: [id])
+  recoveries AdvanceRecovery[]
+
+  @@index([employeeId])
+}
+
+/// Part of an advance paid back, through a payslip or directly.
+model AdvanceRecovery {
+  id        String   @id @default(uuid()) @db.Uuid
+  advanceId String   @db.Uuid
+  /// Null when paid back directly, not through salary.
+  payslipId String?  @db.Uuid
+  amount    Decimal  @db.Decimal(12, 2)
+  date      DateTime @db.Date
+  note      String?
+  createdBy String?
+  createdAt DateTime @default(now())
+
+  advance SalaryAdvance @relation(fields: [advanceId], references: [id], onDelete: Cascade)
+  payslip Payslip?      @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+
+  @@index([advanceId])
+  @@index([payslipId])
+}
+
+/// One person's changes to a month that is not finalised: bonus, extra deduction, skipped, tax set by hand.
+model PayslipDraft {
+  id         String   @id @default(uuid()) @db.Uuid
+  employeeId String   @db.Uuid
+  month      String
+  data       Json     @default("{}")
+  updatedAt  DateTime @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, month])
+}
+
+/// A company's finalised payroll for one month. Until then the month is worked out live.
+model PayrollRun {
+  id          String   @id @default(uuid()) @db.Uuid
+  companyId   String   @db.Uuid
+  /// e.g. "2026-12"
+  month       String
+  /// The rules used, so later changes to rates never alter this month.
+  settings    Json
+  finalizedBy String?
+  finalizedAt DateTime @default(now())
+
+  company  Company   @relation(fields: [companyId], references: [id])
+  payslips Payslip[]
+
+  @@unique([companyId, month])
+}
+
+/// A finalised salary slip. `detail` holds every line as printed.
+model Payslip {
+  id               String         @id @default(uuid()) @db.Uuid
+  runId            String         @db.Uuid
+  employeeId       String         @db.Uuid
+  month            String
+  number           String
+  /// Snapshots of the employee, company and pay terms at the time.
+  employee         Json
+  company          Json
+  detail           Json
+  gross            Decimal        @db.Decimal(12, 2)
+  deductions       Decimal        @db.Decimal(12, 2)
+  net              Decimal        @db.Decimal(12, 2)
+  employerCost     Decimal        @db.Decimal(12, 2)
+  paidOn           DateTime?      @db.Date
+  paymentMethod    PaymentMethod?
+  paymentReference String?
+  createdAt        DateTime       @default(now())
+
+  run         PayrollRun        @relation(fields: [runId], references: [id], onDelete: Cascade)
+  employeeRef Employee          @relation(fields: [employeeId], references: [id])
+  recoveries  AdvanceRecovery[]
+
+  @@unique([employeeId, month])
+  @@index([runId])
+}
+
+/// A printable invoice design. Brands pick one (Storefront.invoiceTemplateId); the default covers the rest.
+model InvoiceTemplate {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String
+  /// CLASSIC | MODERN | MINIMAL | THERMAL
+  layout      String
+  /// Paper, colours, logo, which sections show, custom texts (see src/invoices/invoice-template.ts).
+  settings    Json         @default("{}")
+  isDefault   Boolean      @default(false)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  storefronts Storefront[]
+}
+
+enum MailProvider {
+  GMAIL
+  HOSTINGER
+  OTHER
+}
+
+/// What an email is for; each purpose can go out from its own mailbox.
+enum MailPurpose {
+  PASSWORD_RESET
+  LOGIN_CODE
+  ORDER_UPDATES
+  INVOICES
+}
+
+/// An SMTP mailbox the system sends from. The password is stored encrypted and never returned.
+model MailAccount {
+  id          String       @id @default(uuid()) @db.Uuid
+  name        String
+  provider    MailProvider @default(OTHER)
+  host        String
+  port        Int          @default(465)
+  /// true = SSL/TLS from the start (port 465); false = STARTTLS (port 587).
+  secure      Boolean      @default(true)
+  username    String
+  passwordEnc String
+  fromName    String
+  fromEmail   String
+  replyTo     String?
+  isDefault   Boolean      @default(false)
+  isEnabled   Boolean      @default(true)
+  lastTestAt  DateTime?
+  lastTestOk  Boolean?
+  lastError   String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  routes MailRoute[]
+}
+
+/// Which mailbox sends each purpose; a purpose without a row uses the default mailbox.
+model MailRoute {
+  purpose   MailPurpose @id
+  accountId String      @db.Uuid
+  account   MailAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+
+/// Small app-wide settings kept as JSON, e.g. which order stages email the customer.
+model AppSetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+enum OneTimeCodePurpose {
+  PASSWORD_RESET
+  LOGIN
+}
+
+/// A short-lived emailed code for password reset or sign-in. Only a hash is stored.
+model OneTimeCode {
+  id        String             @id @default(uuid()) @db.Uuid
+  userId    String             @db.Uuid
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   OneTimeCodePurpose
+  codeHash  String
+  attempts  Int                @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime           @default(now())
+
+  @@index([userId, purpose, createdAt])
+}
+
+/// A page on a brand's website: the home page (slug "home") or a custom page such as About or a policy.
+model StorePage {
+  id           String     @id @default(uuid()) @db.Uuid
+  storefrontId String     @db.Uuid
+  storefront   Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  slug         String
+  title        String
+  /// Ordered blocks (hero, banner, products, text…), see storefronts/design.ts.
+  sections     Json       @default("[]")
+  seo          Json       @default("{}")
+  isPublished  Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([storefrontId, slug])
+}
+
+/// A blog article on one brand's website.
+model BlogPost {
+  id           String     @id @default(uuid()) @db.Uuid
+  storefrontId String     @db.Uuid
+  storefront   Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  slug         String
+  title        String
+  excerpt      String     @default("")
+  coverUrl     String?
+  /// Article text in the studio's simple format (paragraphs, ## headings, lists, images, links).
+  body         String     @default("")
+  tags         String[]   @default([])
+  author       String     @default("")
+  /// SKUs of products shown under the article.
+  productSkus  String[]   @default([])
+  seo          Json       @default("{}")
+  isPublished  Boolean    @default(false)
+  publishedAt  DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([storefrontId, slug])
+  @@index([storefrontId, isPublished, publishedAt])
+}
+
+enum DiscountKind {
+  /// Applies when the customer enters the code at checkout.
+  COUPON
+  /// Applies by itself when the cart qualifies (a sale).
+  AUTOMATIC
+}
+
+enum DiscountType {
+  PERCENT
+  FIXED
+  FREE_SHIPPING
+}
+
+enum DiscountScope {
+  ALL
+  CATEGORIES
+  PRODUCTS
+}
+
+/// A coupon code or an automatic sale on one brand's website.
+model Discount {
+  id                    String        @id @default(uuid()) @db.Uuid
+  storefrontId          String        @db.Uuid
+  storefront            Storefront    @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  name                  String
+  kind                  DiscountKind
+  /// Upper-case code for coupons; null for automatic discounts.
+  code                  String?
+  type                  DiscountType
+  /// Percent (1-100) or rupees off, depending on type.
+  value                 Decimal       @default(0) @db.Decimal(12, 2)
+  /// Largest rupee amount a percentage discount may take off.
+  maxDiscount           Decimal?      @db.Decimal(12, 2)
+  minOrder              Decimal?      @db.Decimal(12, 2)
+  minQuantity           Int?
+  scope                 DiscountScope @default(ALL)
+  categorySlugs         String[]      @default([])
+  productSkus           String[]      @default([])
+  startsAt              DateTime?
+  endsAt                DateTime?
+  /// Total times it can be used; null = unlimited.
+  usageLimit            Int?
+  perCustomerLimit      Int?
+  usedCount             Int           @default(0)
+  firstOrderOnly        Boolean       @default(false)
+  /// A coupon that also applies on top of an automatic sale (otherwise the bigger one wins).
+  combinesWithAutomatic Boolean       @default(false)
+  /// Show the offer on the website (offers section, product badges).
+  showOnSite            Boolean       @default(true)
+  isActive              Boolean       @default(true)
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  redemptions DiscountRedemption[]
+
+  @@unique([storefrontId, code])
+  @@index([storefrontId, kind, isActive])
+}
+
+/// One use of a discount on an order, for usage limits per customer.
+model DiscountRedemption {
+  id         String    @id @default(uuid()) @db.Uuid
+  discountId String    @db.Uuid
+  discount   Discount  @relation(fields: [discountId], references: [id], onDelete: Cascade)
+  saleId     String    @db.Uuid
+  sale       Sale      @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  customerId String?   @db.Uuid
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  amount     Decimal   @db.Decimal(12, 2)
+  createdAt  DateTime  @default(now())
+
+  @@index([discountId, customerId])
+}
+
+/// A sign-in code emailed to a website customer. Only a hash is stored.
+model CustomerCode {
+  id           String     @id @default(uuid()) @db.Uuid
+  storefrontId String     @db.Uuid
+  storefront   Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  email        String
+  codeHash     String
+  attempts     Int        @default(0)
+  expiresAt    DateTime
+  usedAt       DateTime?
+  createdAt    DateTime   @default(now())
+
+  @@index([storefrontId, email, createdAt])
+}
+
+// ───────────────────────── Catalogues & integrations ─────────────────────────
+// These tables keep plain ids instead of relations: a catalogue or a delivery log is a snapshot that
+// outlives the order or customer it was made from.
+
+enum CatalogueStatus {
+  QUEUED
+  BUILDING
+  READY
+  FAILED
+}
+
+/// A catalogue of item photos for one customer, made from an order or from the lines of an order being taken.
+model Catalogue {
+  id            String          @id @default(uuid()) @db.Uuid
+  /// Secret for the customer's link.
+  token         String          @unique
+  companyId     String          @db.Uuid
+  storefrontId  String?         @db.Uuid
+  saleId        String?         @db.Uuid
+  title         String
+  customerName  String?
+  customerPhone String?
+  message       String?
+  /// What to show: { showPrices, showQuantity, showTotal, groupByCategory, perPage }.
+  options       Json            @default("{}")
+  /// Snapshot of the items: [{ sku, name, category, imageUrl, thumb, quantity, price }].
+  items         Json            @default("[]")
+  itemCount     Int             @default(0)
+  status        CatalogueStatus @default(QUEUED)
+  /// Items prepared so far, while building.
+  progress      Int             @default(0)
+  /// The finished PDF, split when it would be too large: [{ path, name, part, parts, pages, items, bytes }].
+  files         Json            @default("[]")
+  error         String?
+  /// Made by itself when an order reached the chosen step; sent as soon as it is ready.
+  autoSend      Boolean         @default(false)
+  views         Int             @default(0)
+  lastViewedAt  DateTime?
+  expiresAt     DateTime?
+  createdById   String?         @db.Uuid
+  startedAt     DateTime?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([saleId])
+  @@index([companyId, createdAt])
+  @@index([status])
+}
+
+/// Something that happened and that integrations may want to hear about. Written in the same transaction as the
+/// change itself, then turned into deliveries and removed by the dispatcher.
+model IntegrationEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  type      String
+  /// Ids and details of what changed, e.g. { saleId, previousStatus }.
+  payload   Json
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+/// An outside API (WhatsApp provider, CRM, any webhook) called when chosen events happen.
+model Integration {
+  id               String   @id @default(uuid()) @db.Uuid
+  name             String
+  preset           String   @default("custom")
+  isActive         Boolean  @default(false)
+  /// Event names, see src/integrations/events.ts.
+  events           String[] @default([])
+  /// Only for these brands, channels or order steps: { storefrontIds, sources, statuses }.
+  filters          Json     @default("{}")
+  method           String   @default("POST")
+  url              String
+  /// { type: NONE | BEARER | BASIC | API_KEY, … } with secrets encrypted.
+  auth             Json     @default("{}")
+  /// [{ name, value }], values may use {{placeholders}}.
+  headers          Json     @default("[]")
+  query            Json     @default("[]")
+  /// Reusable values for {{vars.name}}: [{ name, value, secret }], secret ones encrypted.
+  variables        Json     @default("[]")
+  /// JSON | FORM | TEXT | NONE
+  bodyType         String   @default("JSON")
+  body             String   @default("")
+  formFields       Json     @default("[]")
+  contentType      String?
+  signingSecretEnc String?
+  /// Text the answer must contain to count as sent, for APIs that answer 200 to everything.
+  successText      String?
+  timeoutSeconds   Int      @default(20)
+  maxRetries       Int      @default(4)
+  ratePerMinute    Int?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  deliveries IntegrationDelivery[]
+}
+
+enum DeliveryStatus {
+  QUEUED
+  SENDING
+  RETRYING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+/// One call to an integration, with what was sent and what came back. Secrets are masked in the log.
+model IntegrationDelivery {
+  id              String         @id @default(uuid()) @db.Uuid
+  integrationId   String         @db.Uuid
+  integration     Integration    @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+  event           String
+  /// Order, catalogue, invoice… the event was about, to show deliveries next to it.
+  refId           String?
+  /// What it is about, for people: "Order SO-00012".
+  summary         String         @default("")
+  /// The data the placeholders are filled from.
+  context         Json
+  status          DeliveryStatus @default(QUEUED)
+  attempts        Int            @default(0)
+  nextAttemptAt   DateTime       @default(now())
+  lastAttemptAt   DateTime?
+  request         Json?
+  responseStatus  Int?
+  responseHeaders Json?
+  responseBody    String?
+  durationMs      Int?
+  error           String?
+  createdAt       DateTime       @default(now())
+  finishedAt      DateTime?
+
+  @@index([status, nextAttemptAt])
+  @@index([integrationId, createdAt])
+  @@index([refId])
+}

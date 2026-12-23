@@ -1,0 +1,10 @@
+node_modules/
+dist/
+/uploads/
+/backups/
+coverage/
+.env
+.env.*
+!.env.example
+src/generated/
+*.log

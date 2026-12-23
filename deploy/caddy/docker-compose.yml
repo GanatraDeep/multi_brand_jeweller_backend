@@ -1,0 +1,17 @@
+# Edge proxy shared by all environments. Lives in /opt/jeweller/caddy on the VPS.
+name: jeweller-edge
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host
+    env_file: .env # MAIN_DOMAIN=example.com, ACME_EMAIL=you@example.com
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
