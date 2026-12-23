@@ -3,6 +3,7 @@ import { ConfigModule } from '@nestjs/config';
 import { AuthModule } from './auth/auth.module';
 import { BackupModule } from './backup/backup.module';
 import { CatalogModule } from './catalog/catalog.module';
+import { CataloguesModule } from './catalogues/catalogues.module';
 import { CompaniesModule } from './companies/companies.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { HealthController } from './health/health.controller';
@@ -12,6 +13,7 @@ import { MediaModule } from './media/media.module';
 import { CustomersModule } from './customers/customers.module';
 import { ApprovalsModule } from './approvals/approvals.module';
 import { ImportsModule } from './imports/imports.module';
+import { IntegrationsModule } from './integrations/integrations.module';
 import { InvoicesModule } from './invoices/invoices.module';
 import { HrModule } from './hr/hr.module';
 import { MailModule } from './mail/mail.module';
@@ -53,6 +55,8 @@ import { UsersModule } from './users/users.module';
     HrModule,
     PayrollModule,
     MailModule,
+    CataloguesModule,
+    IntegrationsModule,
   ],
   controllers: [HealthController],
 })

@@ -4,9 +4,10 @@ import { type CompanyScopeValue, companyWhere } from '../common/decorators';
 import { round2 } from '../common/money';
 import { paginate } from '../common/pagination';
 import type { Prisma } from '../generated/prisma/client';
-import { addressText } from '../sales/address';
+import { recordEvent } from '../integrations/events';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
+import { addressText } from '../sales/address';
 import { ensureBuiltIns } from './invoice-templates.controller';
 import { readTemplateSettings } from './invoice-template';
 import { computeTax, readTaxConfig } from './tax';
@@ -166,6 +167,7 @@ export class InvoicesService {
       await tx.saleEvent.create({
         data: { saleId: sale.id, status: sale.status, note: `Invoice ${invoice.number} raised`, userId },
       });
+      await recordEvent(tx, 'invoice.created', { invoiceId: invoice.id, saleId: sale.id });
       return invoice.id;
     });
     return this.get({ companyIds: [companyId] }, id);

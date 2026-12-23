@@ -46,6 +46,8 @@ header, or the request host.
 | Sales by source | `GET /admin/sales/summary` | Website, app, video call, phone, offline; per brand |
 | Shipping stickers | `/admin/shipping/stickers`, `/admin/shipping/templates` | One per parcel of each delivery order; super admin edits designs |
 | Storefront | `/store/config`, `/store/categories`, `/store/products`, `/store/products/:sku` | Public |
+| Catalogues | `/admin/catalogues`, `/store/catalogues/:token` | Photo PDF and web page of an order or a draft, built in the background |
+| Integrations | `/admin/integrations` | WhatsApp or any HTTP API per event, with a playground and a sent log. Super admin only |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
 
 ## Run everything locally with Docker (Windows, macOS, Linux)

@@ -5,6 +5,7 @@ import { discounted, round2 } from '../common/money';
 import { paginate } from '../common/pagination';
 import { type PaymentInput, paymentMethodSchema, paymentStatusFor } from '../common/payments';
 import { Prisma, type SaleStatus } from '../generated/prisma/client';
+import { recordEvent } from '../integrations/events';
 import { InventoryService } from '../inventory/inventory.service';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
@@ -181,6 +182,7 @@ export class SalesService {
       await this.inventory.moveMany(tx, 'out', lines, { type: 'SALE', saleId: sale.id, createdById: userId ?? undefined });
       await redeemOffers(tx, totals.applied, sale);
       await web?.afterCreate?.(tx, sale);
+      await recordEvent(tx, 'order.created', { saleId: sale.id });
       return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: saleInclude });
     }, LONG_TX);
   }
@@ -390,6 +392,7 @@ export class SalesService {
         where: { id },
         data: { status: 'CANCELLED', notes: reason ? `${sale.notes ?? ''}\nCancelled: ${reason}`.trim() : sale.notes },
       });
+      await recordEvent(tx, 'order.cancelled', { saleId: id, previousStatus: sale.status, reason });
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     }, LONG_TX);
   }
@@ -414,6 +417,10 @@ export class SalesService {
           paymentMethod: sale.paymentMethod ?? p.method,
         },
       });
+      await recordEvent(tx, 'order.payment_received', {
+        saleId: id,
+        payment: { amount: p.amount, method: p.method, reference: p.reference },
+      });
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     });
   }
@@ -428,6 +435,7 @@ export class SalesService {
       if (from < 0 || to <= from) throw new ConflictException(`Cannot move an order from ${sale.status} to ${status}`);
       await tx.sale.update({ where: { id }, data: { status } });
       await tx.saleEvent.create({ data: { saleId: id, status, userId, note } });
+      await recordEvent(tx, 'order.status_changed', { saleId: id, status, previousStatus: sale.status });
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     });
   }

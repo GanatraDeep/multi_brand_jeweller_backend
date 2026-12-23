@@ -5,6 +5,7 @@ import { round2 } from '../common/money';
 import type { Prisma } from '../generated/prisma/client';
 import { paginate } from '../common/pagination';
 import { type PaymentInput, paymentMethodSchema, paymentStatusFor } from '../common/payments';
+import { recordEvent } from '../integrations/events';
 import { InventoryService } from '../inventory/inventory.service';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
@@ -175,6 +176,7 @@ export class PurchasesService {
           createdById: userId,
         });
       }
+      await recordEvent(tx, 'purchase.created', { purchaseId: purchase.id });
       return tx.purchase.findUniqueOrThrow({ where: { id: purchase.id }, include: purchaseInclude });
     });
   }
@@ -265,6 +267,10 @@ export class PurchasesService {
         data: { companyId: companyId ?? null, purchaseId: id, amount: p.amount, method: p.method, reference: p.reference, notes: p.notes },
       });
       await tx.purchase.update({ where: { id }, data: { amountPaid: paid, paymentStatus: paymentStatusFor(Number(bill.total), paid) } });
+      await recordEvent(tx, 'purchase.payment_made', {
+        purchaseId: id,
+        payment: { amount: p.amount, method: p.method, reference: p.reference },
+      });
       return tx.purchase.findUniqueOrThrow({ where: { id }, include: purchaseInclude });
     });
   }
