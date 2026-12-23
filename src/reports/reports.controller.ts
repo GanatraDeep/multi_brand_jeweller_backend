@@ -5,13 +5,18 @@ import { z } from 'zod';
 import { CompanyScope, type CompanyScopeValue, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
-import { ReportsService } from './reports.service';
+import { DUE_BANDS, type DuesSide, ReportsService } from './reports.service';
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-06-30');
 const rangeSchema = z.object({ from: day.optional(), to: day.optional(), format: z.enum(['json', 'xlsx']).default('json') });
 const stockSchema = rangeSchema.extend({ categoryId: z.uuid().optional(), search: z.string().optional() });
 const skuSchema = rangeSchema.extend({ sku: z.string().min(1) });
 const dailySchema = z.object({ date: day.optional(), format: z.enum(['json', 'xlsx']).default('json') });
+const duesSchema = z.object({
+  search: z.string().optional(),
+  minDays: z.coerce.number().int().min(0).max(3650).optional(),
+  format: z.enum(['json', 'xlsx']).default('json'),
+});
 
 const head = (cells: string[]): Row => cells.map((value) => ({ value, fontWeight: 'bold' as const, backgroundColor: '#F3EBDD' }));
 const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -181,6 +186,53 @@ export class ReportsController {
         data: [
           head(['Person', 'Orders sold', 'Sales value', ...steps.map((s) => s[0] + s.slice(1).toLowerCase())]),
           ...r.items.map((p) => [p.name, p.sold, p.soldValue, ...steps.map((s) => p.steps[s] ?? 0)]),
+        ],
+      },
+    ]);
+  }
+
+  /** What customers owe, by customer and age. */
+  @RequirePermission(PERMISSIONS.salesRead)
+  @Get('dues/customers')
+  duesCustomers(
+    @CompanyScope() scope: CompanyScopeValue,
+    @Query(new ZodPipe(duesSchema)) q: z.infer<typeof duesSchema>,
+    @Res() res: Response,
+  ) {
+    return this.dues(scope, 'customers', q, res);
+  }
+
+  /** What we owe suppliers, by supplier and age. */
+  @RequirePermission(PERMISSIONS.purchasesRead)
+  @Get('dues/suppliers')
+  duesSuppliers(
+    @CompanyScope() scope: CompanyScopeValue,
+    @Query(new ZodPipe(duesSchema)) q: z.infer<typeof duesSchema>,
+    @Res() res: Response,
+  ) {
+    return this.dues(scope, 'suppliers', q, res);
+  }
+
+  private async dues(scope: CompanyScopeValue, side: DuesSide, q: z.infer<typeof duesSchema>, res: Response) {
+    const r = await this.reports.dues(scope, side, q);
+    if (q.format !== 'xlsx') return res.json(r);
+    const party = side === 'customers' ? 'Customer' : 'Supplier';
+    return sendXlsx(res, `dues-${side}-${r.asOf}.xlsx`, [
+      {
+        sheet: `By ${party.toLowerCase()}`,
+        data: [
+          head([party, 'Phone', 'Bills', 'Oldest (days)', ...DUE_BANDS.map((b) => b.label), 'Total due']),
+          ...r.items.map((i) => [i.name, i.phone, i.bills.length, i.oldestDays, ...i.bands, i.due]),
+          ['Total', null, r.totals.bills, null, ...r.bands.map((b) => b.due), r.totals.due],
+        ],
+      },
+      {
+        sheet: 'Bills',
+        data: [
+          head([party, 'Phone', 'Bill', 'Date', 'Days', 'Company', 'Total', 'Paid', 'Due']),
+          ...r.items.flatMap((i) =>
+            i.bills.map((b) => [i.name, i.phone, b.number, b.date, b.days, b.company ?? 'Central', b.total, b.paid, b.due] as Row),
+          ),
         ],
       },
     ]);

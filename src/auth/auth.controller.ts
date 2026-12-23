@@ -44,7 +44,15 @@ const viewSchema = z.object({
   pageSize: z.number().int().min(5).max(200).optional(),
 });
 
+/** Which dashboard cards and panels a person sees, in order. Unknown keys are ignored by the admin. */
+const dashboardSchema = z.object({
+  cards: z.array(id).max(30),
+  panels: z.array(id).max(30),
+  days: z.number().int().min(1).max(366).optional(),
+});
+
 export const preferencesSchema = z.object({
+  dashboard: dashboardSchema.nullable().optional(),
   views: z.record(id, viewSchema).nullable().optional(),
   sidebar: z
     .object({ rows: z.array(sidebarRowSchema).max(200), hidden: z.array(id).max(100).default([]) })

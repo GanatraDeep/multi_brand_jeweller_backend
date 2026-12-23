@@ -15,6 +15,7 @@ x-api: &api
     MEDIA_PUBLIC_URL: ${PUBLIC_API_URL}
   volumes:
     - uploads:/app/uploads
+    - backups:/app/backups
   depends_on:
     postgres:
       condition: service_healthy
@@ -74,3 +75,4 @@ services:
 volumes:
   pgdata:
   uploads:
+  backups:

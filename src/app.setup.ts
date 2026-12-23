@@ -1,6 +1,7 @@
 import type { INestApplication } from '@nestjs/common';
 import express from 'express';
 import helmet from 'helmet';
+import { maintenanceGate } from './backup/maintenance';
 import { uploadDir } from './media/media.service';
 
 /** Shared app configuration for main.ts and the e2e tests. */
@@ -14,5 +15,9 @@ export function setupApp(app: INestApplication) {
     .map((s) => s.trim())
     .filter(Boolean);
   app.enableCors({ origin: origins.length ? origins : false, credentials: true });
+  // After CORS, so the admin can read the message.
+  app.use(maintenanceGate);
+  // Restoring means uploading a backup of possibly several GB; Node's default gives up after 5 minutes.
+  app.getHttpServer().requestTimeout = 2 * 60 * 60 * 1000;
   app.enableShutdownHooks();
 }

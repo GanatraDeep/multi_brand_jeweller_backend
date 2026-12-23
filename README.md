@@ -40,6 +40,8 @@ header, or the request host.
 | Purchases | `/admin/purchases` | Stock in. Needs `X-Company-Id` |
 | Catalogue settings | `/admin/catalogue-settings` | Price rules, pieces per label, purchase-only products. Super admin edits |
 | Sales | `/admin/sales`, `POST /admin/sales/:id/cancel` | Stock out, refuses overselling. Needs `X-Company-Id` |
+| Dues | `/admin/reports/dues/customers`, `/admin/reports/dues/suppliers` | Unpaid bills by party and age; `format=xlsx` downloads Excel |
+| Backups | `/admin/backups`, `/admin/backups/:id/restore`, `/admin/backups/wipe` | Super admin. See [Backup, restore and wipeout](#backup-restore-and-wipeout) |
 | Storefront | `/store/config`, `/store/categories`, `/store/products`, `/store/products/:sku` | Public |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
 
@@ -110,6 +112,22 @@ TEST_DATABASE_URL=postgresql://jeweller:jeweller@localhost:5432/jeweller_test pn
 2. `pnpm db:migrate --name short_description` creates `prisma/migrations/<timestamp>_short_description/migration.sql`.
 3. Commit the schema and the migration together. CI fails if they disagree.
 4. Keep migrations additive (add, backfill, remove later) so an app rollback never needs a database rollback.
+
+## Backup, restore and wipeout
+
+Super admins do this in the admin under Backup & restore. The code is in `src/backup`.
+
+- **Tables are never listed by hand.** They are read from PostgreSQL, so a table added by a migration is backed up,
+  restored and wiped without any change here. `_prisma_migrations` is the only one left out.
+- A backup is one consistent snapshot of the data, with uploaded photos if chosen, and can be protected with a password
+  (AES-256-GCM). Files are kept in `BACKUP_DIR` (default `./backups`, a private volume in Docker).
+- A restore or wipeout first saves a safety backup, then replaces every row in one transaction: it either completes or
+  changes nothing. Other requests get a 503 meanwhile.
+- A wipeout needs the account password, the typed phrase and, when a mailbox is set up, an emailed code. It then waits
+  30 seconds so it can be cancelled. It keeps the sign-in of whoever started it, and all stored backups.
+- Backups from older versions can be restored: new tables end up empty and new columns get their default. So give new
+  required columns a default, and create default rows from code when they are missing instead of in a migration.
+- Mailbox passwords are encrypted with `MAIL_SECRET`. On a server with another secret, enter them again after a restore.
 
 ## Branches and deploys
 

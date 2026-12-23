@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { CompanyScopeValue } from '../common/decorators';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { dayStart } from '../reports/reports.service';
 
 /** Business days are counted in Indian time. Timestamps are stored as UTC without a zone. */
 const TZ = 'Asia/Kolkata';
@@ -12,7 +13,14 @@ export class DashboardService {
 
   /** Key figures for the last `days` days across the companies in scope (stock is shared, so always global). */
   async summary(scope: CompanyScopeValue, days: number) {
-    const since = new Date(Date.now() - days * 24 * 3600 * 1000);
+    const now = Date.now();
+    const dayMs = 24 * 3600 * 1000;
+    const dayAgo = (n: number) => new Date(now - n * dayMs).toLocaleDateString('en-CA', { timeZone: TZ });
+    // Whole Indian calendar days, today included, so the totals always equal the sum of the daily chart.
+    const since = dayStart(dayAgo(days - 1));
+    // The same stretch just before it, up to the same time of day, for the "vs previous" change.
+    const prevSince = new Date(since.getTime() - days * dayMs);
+    const prevUntil = new Date(now - days * dayMs);
     const companyFilter = scope.companyIds
       ? Prisma.sql`AND s."companyId" IN (${Prisma.join(scope.companyIds.map((id) => Prisma.sql`${id}::uuid`))})`
       : Prisma.empty;
@@ -23,7 +31,21 @@ export class DashboardService {
         })`
       : Prisma.empty;
 
-    const [totals, purchases, outstanding, payable, byDay, byStorefront, topProducts, stock, lowStock, outOfStock] = await Promise.all([
+    const [
+      totals,
+      purchases,
+      outstanding,
+      payable,
+      byDay,
+      byStorefront,
+      topProducts,
+      stock,
+      lowStock,
+      outOfStock,
+      prevSales,
+      prevPurchases,
+      purchasesByDay,
+    ] = await Promise.all([
       this.prisma.$queryRaw<{ total: string | null; count: bigint; collected: string | null }[]>`
           SELECT SUM(s.total) AS total, COUNT(*) AS count, SUM(s."amountPaid") AS collected
           FROM "Sale" s WHERE s.status <> 'CANCELLED' AND s."saleDate" >= ${since} ${companyFilter}`,
@@ -65,20 +87,36 @@ export class DashboardService {
         take: 6,
       }),
       this.prisma.productVariant.count({ where: { isActive: true, stockQuantity: { lte: 0 }, product: { status: 'ACTIVE' } } }),
+      this.prisma.$queryRaw<{ total: string | null; count: bigint; collected: string | null }[]>`
+          SELECT SUM(s.total) AS total, COUNT(*) AS count, SUM(s."amountPaid") AS collected
+          FROM "Sale" s WHERE s.status <> 'CANCELLED' AND s."saleDate" >= ${prevSince} AND s."saleDate" < ${prevUntil} ${companyFilter}`,
+      this.prisma.$queryRaw<{ total: string | null }[]>`
+          SELECT SUM(p.total) AS total FROM "Purchase" p
+          WHERE p."purchaseDate" >= ${prevSince} AND p."purchaseDate" < ${prevUntil} ${purchaseCompanyFilter}`,
+      this.prisma.$queryRaw<{ day: string; total: string }[]>`
+          SELECT to_char((p."purchaseDate" AT TIME ZONE 'UTC') AT TIME ZONE ${TZ}, 'YYYY-MM-DD') AS day, SUM(p.total) AS total
+          FROM "Purchase" p WHERE p."purchaseDate" >= ${since} ${purchaseCompanyFilter} GROUP BY 1`,
     ]);
 
     // One point per day, zeros included, so the trend line has no gaps.
     const series = new Map(byDay.map((d) => [d.day, d]));
+    const bought = new Map(purchasesByDay.map((d) => [d.day, Number(d.total)]));
     const salesByDay = Array.from({ length: days }, (_, i) => {
-      const day = new Date(Date.now() - (days - 1 - i) * 24 * 3600 * 1000).toLocaleDateString('en-CA', { timeZone: TZ });
+      const day = dayAgo(days - 1 - i);
       const row = series.get(day);
-      return { date: day, total: Number(row?.total ?? 0), orders: Number(row?.count ?? 0) };
+      return { date: day, total: Number(row?.total ?? 0), orders: Number(row?.count ?? 0), purchases: bought.get(day) ?? 0 };
     });
 
     return {
       days,
       sales: { total: Number(totals[0]?.total ?? 0), orders: Number(totals[0]?.count ?? 0), collected: Number(totals[0]?.collected ?? 0) },
       purchases: { total: Number(purchases[0]?.total ?? 0), count: Number(purchases[0]?.count ?? 0) },
+      previous: {
+        sales: Number(prevSales[0]?.total ?? 0),
+        orders: Number(prevSales[0]?.count ?? 0),
+        collected: Number(prevSales[0]?.collected ?? 0),
+        purchases: Number(prevPurchases[0]?.total ?? 0),
+      },
       receivable: Number(outstanding[0]?.due ?? 0),
       payable: Number(payable[0]?.due ?? 0),
       salesByDay,
