@@ -49,6 +49,7 @@ model Company {
   payments    Payment[]
   invoices    Invoice[]
   employees   Employee[]
+  payrollRuns PayrollRun[]
 }
 
 enum BusinessModel {
@@ -685,15 +686,21 @@ model Employee {
   allowances    Decimal        @default(0) @db.Decimal(12, 2)
   deductions    Decimal        @default(0) @db.Decimal(12, 2)
   bankDetails   String?
+  /// How this person is paid: basis and rates, extra pay lines, PF/ESI/tax choices (see src/payroll/pay-profile.ts).
+  payProfile    Json           @default("{}")
   status        EmployeeStatus @default(ACTIVE)
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
-  company    Company      @relation(fields: [companyId], references: [id])
-  user       User?        @relation(fields: [userId], references: [id])
-  manager    Employee?    @relation("EmployeeManager", fields: [managerId], references: [id])
-  reports    Employee[]   @relation("EmployeeManager")
+  company    Company           @relation(fields: [companyId], references: [id])
+  user       User?             @relation(fields: [userId], references: [id])
+  manager    Employee?         @relation("EmployeeManager", fields: [managerId], references: [id])
+  reports    Employee[]        @relation("EmployeeManager")
   attendance Attendance[]
+  punches    AttendancePunch[]
+  advances   SalaryAdvance[]
+  drafts     PayslipDraft[]
+  payslips   Payslip[]
 
   @@index([companyId])
 }
@@ -708,25 +715,160 @@ enum AttendanceStatus {
   WEEK_OFF
 }
 
-/// One row per employee per day. `source` leaves room for biometric or app check-ins later.
+/// One row per employee per day. `source` is "manual" or "punch", with room for biometric devices later.
 model Attendance {
-  id         String           @id @default(uuid()) @db.Uuid
-  employeeId String           @db.Uuid
-  date       DateTime         @db.Date
-  status     AttendanceStatus
-  inTime     String?
-  outTime    String?
-  note       String?
-  source     String           @default("manual")
-  markedById String?          @db.Uuid
-  createdAt  DateTime         @default(now())
-  updatedAt  DateTime         @updatedAt
+  id              String           @id @default(uuid()) @db.Uuid
+  employeeId      String           @db.Uuid
+  date            DateTime         @db.Date
+  status          AttendanceStatus
+  inTime          String?
+  outTime         String?
+  note            String?
+  source          String           @default("manual")
+  /// Set when several punch pairs were added up; null works it out from the in and out times.
+  workedMinutes   Int?
+  /// Overtime approved by hand; null works it out from the hours worked.
+  overtimeMinutes Int?
+  markedById      String?          @db.Uuid
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
 
   employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   markedBy User?    @relation(fields: [markedById], references: [id])
 
   @@unique([employeeId, date])
   @@index([date])
+}
+
+enum PunchKind {
+  IN
+  OUT
+}
+
+/// Every punch as it happened. The day's Attendance row holds the first in and last out.
+model AttendancePunch {
+  id         String    @id @default(uuid()) @db.Uuid
+  employeeId String    @db.Uuid
+  /// The working day it counts for: a night shift's OUT belongs to the day it started.
+  date       DateTime  @db.Date
+  kind       PunchKind
+  at         DateTime  @default(now())
+  /// Who pressed the button: the employee or the office.
+  by         String?
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, at])
+}
+
+// ───────────────────────── Payroll ─────────────────────────
+
+enum AdvanceKind {
+  ADVANCE
+  LOAN
+  /// Something the employee owes, with no money paid out (goods taken, damage, a shortage).
+  DUE
+}
+
+/// Money an employee has to pay back, recovered from their salary in instalments.
+model SalaryAdvance {
+  id         String         @id @default(uuid()) @db.Uuid
+  employeeId String         @db.Uuid
+  kind       AdvanceKind    @default(ADVANCE)
+  date       DateTime       @db.Date
+  amount     Decimal        @db.Decimal(12, 2)
+  /// Recovered per month; null takes the whole balance from the next salary.
+  instalment Decimal?       @db.Decimal(12, 2)
+  /// First salary month it is recovered from, e.g. "2026-12".
+  startMonth String
+  method     PaymentMethod?
+  reference  String?
+  note       String?
+  createdBy  String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  employee   Employee          @relation(fields: [employeeId], references: [id])
+  recoveries AdvanceRecovery[]
+
+  @@index([employeeId])
+}
+
+/// Part of an advance paid back, through a payslip or directly.
+model AdvanceRecovery {
+  id        String   @id @default(uuid()) @db.Uuid
+  advanceId String   @db.Uuid
+  /// Null when paid back directly, not through salary.
+  payslipId String?  @db.Uuid
+  amount    Decimal  @db.Decimal(12, 2)
+  date      DateTime @db.Date
+  note      String?
+  createdBy String?
+  createdAt DateTime @default(now())
+
+  advance SalaryAdvance @relation(fields: [advanceId], references: [id], onDelete: Cascade)
+  payslip Payslip?      @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+
+  @@index([advanceId])
+  @@index([payslipId])
+}
+
+/// One person's changes to a month that is not finalised: bonus, extra deduction, skipped, tax set by hand.
+model PayslipDraft {
+  id         String   @id @default(uuid()) @db.Uuid
+  employeeId String   @db.Uuid
+  month      String
+  data       Json     @default("{}")
+  updatedAt  DateTime @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, month])
+}
+
+/// A company's finalised payroll for one month. Until then the month is worked out live.
+model PayrollRun {
+  id          String   @id @default(uuid()) @db.Uuid
+  companyId   String   @db.Uuid
+  /// e.g. "2026-12"
+  month       String
+  /// The rules used, so later changes to rates never alter this month.
+  settings    Json
+  finalizedBy String?
+  finalizedAt DateTime @default(now())
+
+  company  Company   @relation(fields: [companyId], references: [id])
+  payslips Payslip[]
+
+  @@unique([companyId, month])
+}
+
+/// A finalised salary slip. `detail` holds every line as printed.
+model Payslip {
+  id               String         @id @default(uuid()) @db.Uuid
+  runId            String         @db.Uuid
+  employeeId       String         @db.Uuid
+  month            String
+  number           String
+  /// Snapshots of the employee, company and pay terms at the time.
+  employee         Json
+  company          Json
+  detail           Json
+  gross            Decimal        @db.Decimal(12, 2)
+  deductions       Decimal        @db.Decimal(12, 2)
+  net              Decimal        @db.Decimal(12, 2)
+  employerCost     Decimal        @db.Decimal(12, 2)
+  paidOn           DateTime?      @db.Date
+  paymentMethod    PaymentMethod?
+  paymentReference String?
+  createdAt        DateTime       @default(now())
+
+  run         PayrollRun        @relation(fields: [runId], references: [id], onDelete: Cascade)
+  employeeRef Employee          @relation(fields: [employeeId], references: [id])
+  recoveries  AdvanceRecovery[]
+
+  @@unique([employeeId, month])
+  @@index([runId])
 }
 
 /// A printable invoice design. Brands pick one (Storefront.invoiceTemplateId); the default covers the rest.
