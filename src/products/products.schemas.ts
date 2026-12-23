@@ -2,6 +2,8 @@ import { patchSchema } from '../common/zod.pipe';
 import { z } from 'zod';
 
 const money = z.number().min(0).multipleOf(0.01);
+/** Grams per piece. */
+export const weightSchema = z.number().positive().max(100_000).multipleOf(0.001);
 
 export const listingSchema = z.object({
   storefrontId: z.uuid(),
@@ -20,6 +22,7 @@ export const productSchema = z.object({
   categoryId: z.uuid(),
   status: z.enum(['DRAFT', 'ACTIVE', 'ARCHIVED']).default('ACTIVE'),
   costPrice: money.default(0),
+  weightGrams: weightSchema.nullable().optional(),
   images: z.array(z.object({ url: z.url(), alt: z.string().optional() })).default([]),
   /** Variant attribute sets, e.g. [{Size:"6"},{Size:"7"}]. Omit for a single-variant product. */
   variants: z.array(z.record(z.string(), z.string())).default([]),
@@ -36,7 +39,7 @@ export const productSchema = z.object({
 });
 
 export const updateProductSchema = patchSchema(
-  productSchema.pick({ name: true, description: true, status: true, costPrice: true, trackStock: true }),
+  productSchema.pick({ name: true, description: true, status: true, costPrice: true, weightGrams: true, trackStock: true }),
 );
 
 export const bulkProductsSchema = z.object({
@@ -65,6 +68,7 @@ export interface ProductSheetEdit {
     categoryId?: string;
     status?: 'ACTIVE' | 'DRAFT' | 'ARCHIVED';
     costPrice?: number;
+    weightGrams?: number;
     trackStock?: boolean;
   };
   /** The full image list in order, when it changed. */

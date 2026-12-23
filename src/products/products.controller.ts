@@ -1,9 +1,11 @@
 import { Body, Controller, Get, OnModuleInit, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { ApprovalsService } from '../approvals/approvals.service';
+import { assertDirectAddAllowed } from '../catalog/catalogue-settings';
 import { AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
+import { PrismaService } from '../prisma/prisma.service';
 import {
   type BulkProductsInput,
   bulkProductsSchema,
@@ -36,6 +38,7 @@ export class ProductsController implements OnModuleInit {
   constructor(
     private readonly products: ProductsService,
     private readonly approvals: ApprovalsService,
+    private readonly prisma: PrismaService,
   ) {}
 
   onModuleInit() {
@@ -55,7 +58,11 @@ export class ProductsController implements OnModuleInit {
       const bulk = (p as { bulk?: BulkProductsInput }).bulk;
       return bulk ? this.products.bulk(bulk) : this.products.update(id!, p as UpdateInput);
     });
-    this.approvals.register('product.prices', (p, id) => this.products.upsertListing(id!, p as ListingInput));
+    this.approvals.register('product.prices', (p, id) => {
+      // Prices entered on a purchase bill come without the rest of the listing.
+      const priceOnly = (p as { priceOnly?: { storefrontId: string; price: number }[] }).priceOnly;
+      return priceOnly ? this.products.setPrices(id!, priceOnly) : this.products.upsertListing(id!, p as ListingInput);
+    });
     this.approvals.register('product.delete', (p) => this.products.bulk(p as BulkProductsInput));
   }
 
@@ -73,7 +80,8 @@ export class ProductsController implements OnModuleInit {
 
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post()
-  create(@CurrentUser() user: AuthUser, @Body(new ZodPipe(productSchema)) body: ProductInput) {
+  async create(@CurrentUser() user: AuthUser, @Body(new ZodPipe(productSchema)) body: ProductInput) {
+    await assertDirectAddAllowed(this.prisma);
     return this.approvals.gate(user, 'product.create', { summary: `New product ${body.name}`, payload: body }, () =>
       this.products.create(body, user.id),
     );
@@ -104,6 +112,8 @@ export class ProductsController implements OnModuleInit {
     if (body.name !== undefined && body.name !== p.name) changes.push(`name → ${body.name}`);
     if (body.status !== undefined && body.status !== p.status) changes.push(`status → ${body.status.toLowerCase()}`);
     if (body.costPrice !== undefined && Number(body.costPrice) !== Number(p.costPrice)) changes.push(`cost → ₹${body.costPrice}`);
+    if (body.weightGrams !== undefined && Number(body.weightGrams) !== Number(p.weightGrams))
+      changes.push(body.weightGrams === null ? 'weight removed' : `weight → ${body.weightGrams} g`);
     if (body.trackStock !== undefined && body.trackStock !== p.trackStock)
       changes.push(body.trackStock ? 'track stock' : 'stop tracking stock');
     if (body.description !== undefined && body.description !== p.description) changes.push('description');

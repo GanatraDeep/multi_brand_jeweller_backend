@@ -18,6 +18,8 @@ import { z } from 'zod';
 import { AllowCentral, type AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
+import { assertDirectAddAllowed } from '../catalog/catalogue-settings';
+import { PrismaService } from '../prisma/prisma.service';
 import { baseUrl } from '../media/media.controller';
 import { ImportsService } from './imports.service';
 import { MAX_IMPORT_BYTES } from './sheet';
@@ -40,7 +42,10 @@ function need(file: Upload) {
 /** Bulk import from Excel (.xlsx) or CSV: download a template, preview with row-by-row errors, then import. */
 @Controller('admin/import')
 export class ImportsController {
-  constructor(private readonly imports: ImportsService) {}
+  constructor(
+    private readonly imports: ImportsService,
+    private readonly prisma: PrismaService,
+  ) {}
 
   @RequirePermission(PERMISSIONS.productsRead)
   @Get('products/template')
@@ -54,6 +59,7 @@ export class ImportsController {
   @Post('products/preview')
   @UseInterceptors(fileInterceptor)
   async previewProducts(@UploadedFile() file: Upload) {
+    await assertDirectAddAllowed(this.prisma);
     const f = need(file);
     const { inputs: _inputs, ...preview } = await this.imports.previewProducts(f.buffer, f.originalname);
     return preview;
@@ -62,12 +68,13 @@ export class ImportsController {
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post('products')
   @UseInterceptors(fileInterceptor)
-  importProducts(
+  async importProducts(
     @UploadedFile() file: Upload,
     @Query(new ZodPipe(productImportQuery)) q: z.infer<typeof productImportQuery>,
     @Req() req: Request,
     @CurrentUser() user: AuthUser,
   ) {
+    await assertDirectAddAllowed(this.prisma);
     const f = need(file);
     return this.imports.startProductImport(f.buffer, f.originalname, {
       downloadImages: q.downloadImages === 'true',

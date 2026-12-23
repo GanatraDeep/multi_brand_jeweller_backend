@@ -50,6 +50,7 @@ export async function createProductInTx(tx: Prisma.TransactionClient, input: Omi
       categoryId: input.categoryId,
       status: input.status,
       costPrice: input.costPrice,
+      weightGrams: input.weightGrams,
       trackStock: input.trackStock,
       options,
       variants: { create: variants },
@@ -62,6 +63,17 @@ export async function createProductInTx(tx: Prisma.TransactionClient, input: Omi
     await tx.storefrontProduct.create({ data: toListingData(product.id, product.images, listing) });
   }
   return tx.product.findUniqueOrThrow({ where: { id: product.id }, include: productInclude });
+}
+
+/** Sets a product's price on some storefronts, listing it where it is new. Discount, MOQ and visibility stay as they are. */
+export async function setPricesInTx(tx: Prisma.TransactionClient, productId: string, prices: { storefrontId: string; price: number }[]) {
+  for (const { storefrontId, price } of prices) {
+    await tx.storefrontProduct.upsert({
+      where: { storefrontId_productId: { storefrontId, productId } },
+      create: { storefrontId, productId, price },
+      update: { price },
+    });
+  }
 }
 
 /** A new product's variants in the order of its `variants` input (RG001-01, -02 … -100 sorted by number). */
@@ -221,6 +233,12 @@ export class ProductsService {
           });
       }
     });
+  }
+
+  /** Changes only the prices, leaving each listing's discount, MOQ, visibility and images alone. */
+  async setPrices(productId: string, prices: { storefrontId: string; price: number }[]) {
+    await this.prisma.$transaction((tx) => setPricesInTx(tx, productId, prices));
+    return this.get(productId);
   }
 
   /** Creates or replaces this product's listing on one storefront (price, discount, MOQ, images). */

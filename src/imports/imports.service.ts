@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import writeXlsxFile, { type Row } from 'write-excel-file/node';
 import { ApprovalRequiredException, ApprovalsService } from '../approvals/approvals.service';
+import { readCatalogueSettings } from '../catalog/catalogue-settings';
+import { calculatePrices } from '../catalog/price-rules';
 import { type CategoryWrite, writeCategories } from '../catalog/category-writes';
 import type { AuthUser } from '../common/decorators';
 import { MediaService } from '../media/media.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { ProductInput, ProductSheetEdit } from '../products/products.schemas';
 import { ProductsService } from '../products/products.service';
-import { headerKey, list, num, readTable, text, yesNo } from './sheet';
+import { GSTIN_RE } from '../purchases/purchases.service';
+import { headerKey, list, num, readTable, type SheetRow, text, yesNo } from './sheet';
 
 const STATUSES = ['ACTIVE', 'DRAFT', 'ARCHIVED'] as const;
 const URL_RE = /^https?:\/\/\S+$/i;
@@ -82,6 +85,8 @@ export interface ImportJob {
 
 const sameText = (a: string | null | undefined, b: string | null | undefined) =>
   (a ?? '').replace(/\r\n/g, '\n').trim() === (b ?? '').replace(/\r\n/g, '\n').trim();
+/** A price cell that takes the product off that storefront. */
+const isOff = (v: SheetRow['cells'][string] | undefined) => /^(off|remove|-)$/i.test(text(v) ?? '');
 const inr = (n: number) => `₹${n.toLocaleString('en-IN')}`;
 
 /** Runs at most `limit` tasks at a time. */
@@ -106,12 +111,28 @@ function limiter(limit: number) {
 const IMAGE_CONCURRENCY = 6;
 const KEEP_JOBS_MS = 6 * 60 * 60 * 1000;
 
+export interface PurchaseVendorPreview {
+  name: string;
+  gstin?: string;
+  phone?: string;
+  address?: string;
+}
+
 export interface PurchaseLinePreview {
   row: number;
   sku?: string;
   name?: string;
   quantity?: number;
   unitCost?: number;
+  /** The unit cost came from the price rule, not the sheet. */
+  costCalculated?: boolean;
+  weightGrams?: number;
+  /** Sale price on the base brand. */
+  salePrice?: number;
+  /** Other brands' sale prices typed in the sheet, used instead of the calculated ones. */
+  prices?: { storefrontId: string; price: number }[];
+  /** Index into the preview's `vendors`. */
+  vendor?: number;
   /** Set on rows for a design bought for the first time; rows with the same name and category form one product. */
   newProduct?: { name: string; categoryId: string; categoryName: string; attributes: Record<string, string> };
   errors: string[];
@@ -130,6 +151,17 @@ function parseVariation(value: string | undefined, errors: string[]): Record<str
     else out[key] = val;
   }
   return out;
+}
+
+/** The "Weight (g)" cell: grams per piece, to the milligram. */
+function weight(cells: SheetRow['cells'], errors: string[]) {
+  const cell = cells.weightg ?? cells.weightgrams ?? cells.weight;
+  const s = text(cell);
+  if (s === undefined) return undefined;
+  const n = Number(s.replace(/\s*(g|gm|gms|grams?)$/i, '').replace(/,/g, ''));
+  if (Number.isFinite(n) && n > 0 && n <= 100_000) return Math.round(n * 1000) / 1000;
+  errors.push(`Weight "${s}" must be a number of grams above 0`);
+  return undefined;
 }
 
 const bold = (value: string) => ({ value, fontWeight: 'bold' as const, backgroundColor: '#F3EBDD' });
@@ -161,6 +193,7 @@ export class ImportsService {
       'Description',
       'Status',
       'Cost price',
+      'Weight (g)',
       'Track stock',
       'Variant name',
       'Variant values',
@@ -173,6 +206,7 @@ export class ImportsService {
       'Gold plated kundan choker with matching earrings',
       'ACTIVE',
       450,
+      32.5,
       'Yes',
       'Size',
       'Free size',
@@ -187,11 +221,15 @@ export class ImportsService {
         `One of: ${categories.map((c) => `${c.name} (${c.skuPrefix})`).join(', ') || 'create categories first'}. The SKU is generated from it.`,
       ],
       ['Status', 'ACTIVE (default), DRAFT or ARCHIVED.'],
-      ['Cost price', 'Your buying cost per piece, in rupees.'],
+      ['Cost price', 'Your buying cost per piece, in rupees. Left empty, it follows your price rule when you have one.'],
+      ['Weight (g)', 'Optional: weight of one piece in grams.'],
       ['Track stock', 'Yes (default) or No. No is for made-to-order items: orders never check or reduce stock.'],
       ['Variant name / values', 'Optional. For example Size and "6, 7, 8" makes three variants: RG012-01, RG012-02 and RG012-03.'],
       ['Image links', 'Public image links separated by commas. The server downloads each one and stores it as compressed WebP.'],
-      ['<Storefront> price', 'Selling price on that storefront. Leave it empty to keep the product off that storefront.'],
+      [
+        '<Storefront> price',
+        'Selling price on that storefront. Left empty, it is calculated from the base brand price when you have a price rule for it; otherwise the product stays off that storefront. Write "off" to always keep it off.',
+      ],
       ['<Storefront> discount %', 'Optional discount, 0 to 100.'],
       ['<Storefront> MOQ', 'Optional minimum order quantity (wholesale).'],
       [],
@@ -211,11 +249,12 @@ export class ImportsService {
 
   /** Validates every row without writing anything. */
   async previewProducts(buffer: Buffer, filename?: string) {
-    const [{ headers, rows }, categories, storefronts, existing] = await Promise.all([
+    const [{ headers, rows }, categories, storefronts, existing, { pricing }] = await Promise.all([
       readTable(buffer, filename),
       this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } }),
       this.storefronts(),
       this.prisma.product.findMany({ select: { name: true, categoryId: true } }),
+      readCatalogueSettings(this.prisma),
     ]);
     const keys = new Set(headers.map(headerKey));
     const missing = ['name', 'category'].filter((k) => !keys.has(k));
@@ -247,7 +286,8 @@ export class ImportsService {
       const statusText = (text(cells.status) ?? 'ACTIVE').toUpperCase();
       const status = STATUSES.find((s) => s === statusText);
       if (!status) errors.push(`Status must be ACTIVE, DRAFT or ARCHIVED`);
-      const costPrice = num(cells.costprice ?? cells.cost, 'Cost price', errors, { min: 0 }) ?? 0;
+      const typedCost = num(cells.costprice ?? cells.cost, 'Cost price', errors, { min: 0 });
+      const weightGrams = weight(cells, errors);
       const trackStock = yesNo(cells.trackstock, 'Track stock', errors, true);
       const variantName = text(cells.variantname);
       const variantValues = list(cells.variantvalues);
@@ -259,9 +299,18 @@ export class ImportsService {
 
       const prices: ProductPreviewRow['prices'] = [];
       const listings: ProductInput['listings'] = [];
+      const baseCol = sfCols.find((c) => c.s.id === pricing.baseStorefrontId)?.price;
+      const basePrice = baseCol && !isOff(cells[baseCol]) ? num(cells[baseCol], 'Price', [], { min: 0 }) : undefined;
+      const calculated = basePrice === undefined ? undefined : calculatePrices(pricing, category?.id, basePrice);
+      const costPrice = typedCost ?? calculated?.cost ?? 0;
+      if (typedCost === undefined && calculated?.cost !== undefined) warnings.push(`Cost price from your price rule: ${inr(costPrice)}`);
       for (const c of sfCols) {
-        const price = c.price ? num(cells[c.price], `${c.s.name} price`, errors, { min: 0 }) : undefined;
+        if (c.price && isOff(cells[c.price])) continue;
+        const typed = c.price ? num(cells[c.price], `${c.s.name} price`, errors, { min: 0 }) : undefined;
+        const blank = !c.price || text(cells[c.price]) === undefined;
+        const price = typed ?? (blank ? calculated?.brands[c.s.id] : undefined);
         if (price === undefined) continue;
+        if (blank) warnings.push(`${c.s.name} price from your price rule: ${inr(price)}`);
         const discountPercent =
           (c.discount ? num(cells[c.discount], `${c.s.name} discount`, errors, { min: 0, max: 100 }) : undefined) ?? 0;
         const moq = c.moq ? num(cells[c.moq], `${c.s.name} MOQ`, errors, { min: 1, int: true }) : undefined;
@@ -307,6 +356,7 @@ export class ImportsService {
                 categoryId: category.id,
                 status,
                 costPrice,
+                weightGrams,
                 trackStock,
                 images: images.map((url) => ({ url, alt: name })),
                 variants,
@@ -515,7 +565,7 @@ export class ImportsService {
       }),
       this.storefronts(),
     ]);
-    const head = ['SKU *', 'Name', 'Category', 'Description', 'Status', 'Cost price', 'Track stock', 'Image links'];
+    const head = ['SKU *', 'Name', 'Category', 'Description', 'Status', 'Cost price', 'Weight (g)', 'Track stock', 'Image links'];
     const sfHead = storefronts.flatMap((s) => [`${s.name} price`, `${s.name} discount %`, `${s.name} MOQ`, `${s.name} visible`]);
     const rows: Row[] = products.map((p) => {
       const bySf = new Map(p.storefronts.map((l) => [l.storefrontId, l]));
@@ -526,6 +576,7 @@ export class ImportsService {
         p.description,
         p.status,
         Number(p.costPrice),
+        p.weightGrams === null ? null : Number(p.weightGrams),
         p.trackStock ? 'Yes' : 'No',
         p.images.map((i) => i.url).join(', ') || null,
         ...storefronts.flatMap((s) => {
@@ -644,6 +695,11 @@ export class ImportsService {
         data.costPrice = cost;
         changes.push(`Cost ${inr(Number(p.costPrice))} → ${inr(cost)}`);
       }
+      const grams = weight(cells, errors);
+      if (grams !== undefined && grams !== Number(p.weightGrams)) {
+        data.weightGrams = grams;
+        changes.push(p.weightGrams === null ? `Weight ${grams} g` : `Weight ${Number(p.weightGrams)} g → ${grams} g`);
+      }
       if (text(cells.trackstock) !== undefined) {
         const track = yesNo(cells.trackstock, 'Track stock', errors, p.trackStock);
         if (track !== p.trackStock) {
@@ -675,8 +731,7 @@ export class ImportsService {
       const bySf = new Map(p.storefronts.map((l) => [l.storefrontId, l]));
       for (const c of sfCols) {
         const cur = bySf.get(c.s.id);
-        const priceText = c.price ? text(cells[c.price]) : undefined;
-        if (priceText && /^(off|remove|-)$/i.test(priceText)) {
+        if (c.price && isOff(cells[c.price])) {
           if (cur) {
             listings.push({ storefrontId: c.s.id, remove: true });
             changes.push(`Off ${c.s.name}`);
@@ -980,31 +1035,52 @@ export class ImportsService {
     return { saved, skipped, warnings };
   }
 
+  /** One sheet per bill: vendor columns, then a row per item with weight, sale price and any brand price set by hand. */
   async purchaseTemplate() {
-    const sample = await this.prisma.productVariant.findMany({
-      take: 2,
-      orderBy: { sku: 'asc' },
-      select: { sku: true, product: { select: { costPrice: true } } },
-    });
-    const category = await this.prisma.category.findFirst({ orderBy: { name: 'asc' }, select: { skuPrefix: true } });
-    const rows: Row[] = (sample.length ? sample : [{ sku: 'RG001', product: { costPrice: 450 } }]).map((v, i) => [
-      v.sku,
-      10 * (i + 1),
-      Number(v.product.costPrice),
-      null,
-      null,
-      null,
+    const [sample, category, storefronts, settings] = await Promise.all([
+      this.prisma.productVariant.findMany({
+        take: 2,
+        orderBy: { sku: 'asc' },
+        select: { sku: true, product: { select: { costPrice: true } } },
+      }),
+      this.prisma.category.findFirst({ orderBy: { name: 'asc' }, select: { skuPrefix: true } }),
+      this.storefronts(),
+      readCatalogueSettings(this.prisma),
     ]);
+    const base = storefronts.find((s) => s.id === settings.pricing.baseStorefrontId);
+    const others = storefronts.filter((s) => s.id !== base?.id);
+    const head = [
+      'SKU',
+      'Quantity *',
+      'Sale price',
+      'Unit cost',
+      'Weight (g)',
+      'New product name',
+      'Category',
+      'Variation',
+      ...others.map((s) => `${s.name} price`),
+      'Vendor firm name',
+      'GST no.',
+      'Mobile no.',
+      'Address',
+    ];
+    const vendor = ['Rajkot Kundan Works', '24ABCDE1234F1Z5', '9876543210', '12 Soni Bazaar, Rajkot'];
+    const line = (cells: (string | number | null)[], v: (string | null)[]): Row => [...cells, ...others.map(() => null), ...v];
+    const noVendor = [null, null, null, null];
+    const rows: Row[] = (sample.length ? sample : [{ sku: 'RG001', product: { costPrice: 450 } }]).map((v, i) =>
+      line([v.sku, 10 * (i + 1), null, Number(v.product.costPrice), null, null, null, null], i === 0 ? vendor : noVendor),
+    );
     const prefix = category?.skuPrefix ?? 'RG';
     rows.push(
-      [null, 4, 520, 'Lotus Pearl Ring', prefix, 'Size: 6 | Color: Gold'],
-      [null, 6, 520, 'Lotus Pearl Ring', prefix, 'Size: 7 | Color: Gold'],
+      line([null, 4, 650, 520, 8.5, 'Lotus Pearl Ring', prefix, 'Size: 6 | Color: Gold'], noVendor),
+      line([null, 6, 650, 520, 8.5, 'Lotus Pearl Ring', prefix, 'Size: 7 | Color: Gold'], noVendor),
     );
+    const baseName = base?.name ?? 'the base brand';
     return writeXlsxFile([
       {
         sheet: 'Purchase lines',
-        data: [['SKU', 'Quantity *', 'Unit cost', 'New product name', 'Category', 'Variation'].map(bold), ...rows],
-        columns: [{ width: 18 }, { width: 14 }, { width: 14 }, { width: 26 }, { width: 16 }, { width: 30 }],
+        data: [head.map(bold), ...rows],
+        columns: head.map((h) => ({ width: /name|variation|address/i.test(h) ? 28 : Math.max(14, h.length + 3) })),
         stickyRowsCount: 1,
       },
       {
@@ -1013,7 +1089,15 @@ export class ImportsService {
           [bold('Column'), bold('What to enter')],
           ['SKU', 'For products you already have: the product or variant SKU from the label (for example RG012 or RG012-02).'],
           ['Quantity *', 'Pieces received.'],
-          ['Unit cost', "Cost per piece. Leave empty to use the product's cost price. Required for new products."],
+          [
+            'Sale price',
+            `Sale price per piece on ${baseName}. The purchase price and the other brands' prices are worked out from it with your price rules. On a product you already have, leave it empty to keep its prices.`,
+          ],
+          [
+            'Unit cost',
+            "Purchase price per piece. Leave it empty to use your price rule, or the product's cost price. A new product needs a unit cost, or a sale price with a purchase price rule.",
+          ],
+          ['Weight (g)', 'Optional: weight of one piece in grams.'],
           [
             'New product name',
             'For a design bought for the first time: leave SKU empty and give its name. It is created with the purchase.',
@@ -1023,13 +1107,20 @@ export class ImportsService {
             'Variation',
             'New products only, optional: one row per size or colour, like "Size: 6 | Color: Gold". Rows with the same name and category become one product.',
           ],
+          ...(others.length
+            ? ([['<Brand> price', "Optional: that brand's sale price, used instead of the calculated one."]] as Row[])
+            : []),
+          [
+            'Vendor firm name, GST no., Mobile no., Address',
+            'Fill them on the first row; rows below with no vendor belong to the same one. If a sheet has several vendors, you pick which bill to enter.',
+          ],
         ],
-        columns: [{ width: 16 }, { width: 100 }],
+        columns: [{ width: 28 }, { width: 110 }],
       },
     ]).toBuffer();
   }
 
-  /** Reads purchase lines (SKU, quantity, unit cost) and checks each SKU; the bill itself is saved from the purchase form. */
+  /** Reads a purchase sheet: vendors, items and prices, checked row by row. The bill itself is saved from the purchase form. */
   async previewPurchaseLines(buffer: Buffer, filename?: string) {
     const { headers, rows } = await readTable(buffer, filename);
     const keys = new Set(headers.map(headerKey));
@@ -1040,10 +1131,15 @@ export class ImportsService {
       .filter(([k]) => !keys.has(k) && !(k === 'quantity' && keys.has('qty')) && !(k === 'sku' && keys.has('newproductname')))
       .map(([, l]) => l);
     const skus = [...new Set(rows.map((r) => text(r.cells.sku)?.toUpperCase()).filter((s): s is string => !!s))];
-    const variants = await this.prisma.productVariant.findMany({
-      where: { sku: { in: skus, mode: 'insensitive' } },
-      select: { sku: true, attributes: true, product: { select: { name: true, costPrice: true } } },
-    });
+    const [variants, categories, storefronts, { pricing }] = await Promise.all([
+      this.prisma.productVariant.findMany({
+        where: { sku: { in: skus, mode: 'insensitive' } },
+        select: { sku: true, attributes: true, product: { select: { name: true, costPrice: true, categoryId: true } } },
+      }),
+      this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } }),
+      this.storefronts(),
+      readCatalogueSettings(this.prisma),
+    ]);
     const bySku = new Map(variants.map((v) => [v.sku.toUpperCase(), v]));
     // A product SKU whose product has variants (RG012 → RG012-01…) gets a pointer to the variant SKUs.
     const parents = await this.prisma.product.findMany({
@@ -1051,15 +1147,66 @@ export class ImportsService {
       select: { sku: true, variants: { select: { sku: true }, orderBy: { sku: 'asc' }, take: 3 } },
     });
     const variantHint = new Map(parents.map((p) => [p.sku.toUpperCase(), p.variants.map((v) => v.sku)]));
-    const categories = await this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } });
     const findCategory = (v: string | undefined) =>
       v ? categories.find((c) => c.skuPrefix.toUpperCase() === v.toUpperCase() || c.name.toLowerCase() === v.toLowerCase()) : undefined;
+    const priceCols = storefronts.map((s) => ({
+      s,
+      key: [headerKey(s.name), headerKey(s.slug)].map((n) => `${n}price`).find((k) => keys.has(k)),
+    }));
+
+    /** Weight, sale price and brand prices of a row, with the calculated purchase price when the sheet gives none. */
+    const readPrices = (cells: SheetRow['cells'], categoryId: string | undefined, errors: string[]) => {
+      const weightGrams = weight(cells, errors);
+      const byHand = new Map<string, number>();
+      for (const { s, key } of priceCols) {
+        const price = key ? num(cells[key], `${s.name} price`, errors, { min: 0 }) : undefined;
+        if (price !== undefined) byHand.set(s.id, price);
+      }
+      const baseId = pricing.baseStorefrontId;
+      const salePrice =
+        num(cells.saleprice ?? cells.sellingprice, 'Sale price', errors, { min: 0 }) ?? (baseId ? byHand.get(baseId) : undefined);
+      const calculated = salePrice === undefined ? undefined : calculatePrices(pricing, categoryId, salePrice);
+      // Only prices typed in the sheet; the purchase form shows the calculated ones and lets people change them.
+      const prices = [...byHand].filter(([id]) => id !== baseId).map(([storefrontId, price]) => ({ storefrontId, price }));
+      return { weightGrams, salePrice, prices, cost: calculated?.cost };
+    };
+
+    const vendors: PurchaseVendorPreview[] = [];
+    let vendor: number | undefined;
+    /** Rows with no vendor belong to the one above. */
+    const readVendor = (cells: SheetRow['cells'], errors: string[]) => {
+      const name = text(cells.vendorfirmname ?? cells.vendorname ?? cells.vendor ?? cells.suppliername ?? cells.supplier);
+      const gstin = text(cells.gstno ?? cells.gstin ?? cells.gst)
+        ?.replace(/\s/g, '')
+        .toUpperCase();
+      const phone = text(cells.mobileno ?? cells.mobile ?? cells.phone);
+      const address = text(cells.address ?? cells.vendoraddress);
+      if (gstin && !GSTIN_RE.test(gstin)) errors.push(`GST no. "${gstin}" must have 15 characters, like 24ABCDE1234F1Z5`);
+      if (!name) {
+        if ((gstin || phone || address) && vendor === undefined) errors.push('Vendor firm name is missing');
+        return vendor;
+      }
+      const at = vendors.findIndex((v) => v.name.toLowerCase() === name.toLowerCase() && (!gstin || !v.gstin || v.gstin === gstin));
+      const known = vendors[at];
+      if (!known) {
+        vendors.push({ name, gstin, phone, address });
+        vendor = vendors.length - 1;
+      } else {
+        known.gstin ??= gstin;
+        known.phone ??= phone;
+        known.address ??= address;
+        vendor = at;
+      }
+      return vendor;
+    };
+
     const counts = new Map<string, number>();
     const lines: PurchaseLinePreview[] = rows.map(({ row, cells }) => {
       const errors: string[] = [];
       const warnings: string[] = [];
       const skuText = text(cells.sku)?.toUpperCase();
       const newName = text(cells.newproductname ?? cells.productname ?? cells.name);
+      const vendorIndex = readVendor(cells, errors);
       if (!skuText && newName) {
         const categoryText = text(cells.category);
         const category = findCategory(categoryText);
@@ -1068,15 +1215,21 @@ export class ImportsService {
         const attributes = parseVariation(text(cells.variation ?? cells.variations), errors);
         const quantity = num(cells.quantity ?? cells.qty, 'Quantity', errors, { min: 1, int: true });
         if (quantity === undefined && !errors.some((e) => e.startsWith('Quantity'))) errors.push('Quantity is missing');
-        const unitCost = num(cells.unitcost ?? cells.cost ?? cells.rate, 'Unit cost', errors, { min: 0 });
+        const { cost, ...prices } = readPrices(cells, category?.id, errors);
+        const typedCost = num(cells.unitcost ?? cells.cost ?? cells.rate, 'Unit cost', errors, { min: 0 });
+        const unitCost = typedCost ?? cost;
         if (unitCost === undefined && !errors.some((e) => e.startsWith('Unit cost')))
           errors.push('Unit cost is missing for the new product');
+        else if (typedCost === undefined && cost !== undefined) warnings.push(`Unit cost from your price rule: ₹${cost}`);
         const attrs = Object.values(attributes).join(' / ');
         return {
           row,
           name: `${newName}${attrs ? ` (${attrs})` : ''}`,
           quantity,
           unitCost,
+          costCalculated: typedCost === undefined && cost !== undefined,
+          ...prices,
+          vendor: vendorIndex,
           newProduct: category ? { name: newName, categoryId: category.id, categoryName: category.name, attributes } : undefined,
           errors,
           warnings,
@@ -1089,7 +1242,10 @@ export class ImportsService {
       else if (!v) errors.push(`No product with SKU ${skuText}`);
       const quantity = num(cells.quantity ?? cells.qty, 'Quantity', errors, { min: 1, int: true });
       if (quantity === undefined && !errors.some((e) => e.startsWith('Quantity'))) errors.push('Quantity is missing');
-      let unitCost = num(cells.unitcost ?? cells.cost ?? cells.rate, 'Unit cost', errors, { min: 0 });
+      const { cost, ...prices } = readPrices(cells, v?.product.categoryId, errors);
+      const typedCost = num(cells.unitcost ?? cells.cost ?? cells.rate, 'Unit cost', errors, { min: 0 });
+      let unitCost = typedCost ?? cost;
+      if (typedCost === undefined && cost !== undefined) warnings.push(`Unit cost from your price rule: ₹${cost}`);
       if (unitCost === undefined && v) {
         unitCost = Number(v.product.costPrice);
         warnings.push(`Unit cost taken from the product: ₹${unitCost}`);
@@ -1102,12 +1258,15 @@ export class ImportsService {
         name: v ? `${v.product.name}${attrs ? ` (${attrs})` : ''}` : undefined,
         quantity,
         unitCost,
+        costCalculated: typedCost === undefined && cost !== undefined,
+        ...prices,
+        vendor: vendorIndex,
         errors,
         warnings,
       };
     });
     for (const l of lines)
       if (l.sku && (counts.get(l.sku.toUpperCase()) ?? 0) > 1) l.warnings.push('This SKU appears on more than one row');
-    return { columnsMissing, total: lines.length, valid: lines.filter((l) => !l.errors.length).length, lines };
+    return { columnsMissing, vendors, total: lines.length, valid: lines.filter((l) => !l.errors.length).length, lines };
   }
 }

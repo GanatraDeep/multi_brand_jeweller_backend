@@ -1491,4 +1491,187 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const inStock = await http().get('/admin/labels/items').query({ inStock: 'true' }).set(auth()).expect(200);
     expect(inStock.body.items.every((i: { stock: number }) => i.stock > 0)).toBe(true);
   });
+
+  describe('price rules, vendors and purchase-only products', () => {
+    let secondId: string;
+    const keep = { bands: [{ upTo: null, steps: [] as { op: string; value: number }[] }] };
+    const rule = (op: string, value: number) => ({ bands: [{ upTo: null, steps: [{ op, value }] }] });
+    const settings = (over: object = {}) => ({
+      pricing: {
+        baseStorefrontId: storefrontId,
+        rules: { cost: rule('SUBTRACT', 20), brands: { [secondId]: rule('ADD', 80) } },
+      },
+      piecesPerLabel: { [storefrontId]: 12 },
+      ...over,
+    });
+    const save = (body: object, status = 200) => http().put('/admin/catalogue-settings').set(auth()).send(body).expect(status);
+    const productBySearch = async (search: string) =>
+      (await http().get('/admin/products').set(auth()).query({ search }).expect(200)).body.items[0];
+    const priceOn = (p: { storefronts: { storefrontId: string; price: string }[] }, id: string) =>
+      p.storefronts.find((l) => l.storefrontId === id)?.price;
+    const signIn = async (email: string, permissions: string[]) => {
+      const user = await http().post('/admin/users').set(auth()).send({ email, name: email, password: 'secret123' }).expect(201);
+      await http().put(`/admin/users/${user.body.id}/memberships`).set(auth()).send([{ companyId, permissions }]).expect(200);
+      const login = await http().post('/auth/login').send({ email, password: 'secret123' }).expect(200);
+      return { Authorization: `Bearer ${login.body.accessToken}` };
+    };
+
+    beforeAll(async () => {
+      const res = await http()
+        .post('/admin/storefronts')
+        .set(auth())
+        .send({ companyId, name: 'Second Brand', slug: 'second-brand', businessModel: 'D2C' })
+        .expect(201);
+      secondId = res.body.id;
+    });
+
+    it('keeps the owner-only settings and refuses rules that make no sense', async () => {
+      const first = await http().get('/admin/catalogue-settings').set(auth()).expect(200);
+      expect(first.body).toMatchObject({ directProductAdd: true, piecesPerLabel: {}, pricing: { baseStorefrontId: storefrontId } });
+      const saved = await save(settings());
+      expect(saved.body.piecesPerLabel).toEqual({ [storefrontId]: 12 });
+      await save(settings({ piecesPerLabel: { [storefrontId]: 0 } }), 400);
+      await save(settings({ pricing: { rules: { cost: rule('SUBTRACT_PERCENT', 120) } } }), 400);
+
+      const buyer = await signIn('rules-buyer@test.local', ['purchases.read', 'purchases.write']);
+      await http().get('/admin/catalogue-settings').set(buyer).expect(200);
+      await http().put('/admin/catalogue-settings').set(buyer).send(settings()).expect(403);
+      const hr = await signIn('rules-hr@test.local', ['hr.manage']);
+      await http().get('/admin/catalogue-settings').set(hr).expect(403);
+    });
+
+    it('reads vendor, weight and sale price from the purchase sheet and fills the cost', async () => {
+      const csv = [
+        'SKU,Quantity,Sale price,Weight (g),New product name,Category,Second Brand price,Vendor firm name,GST no.,Mobile no.,Address',
+        ',12,120,4.25,Pearl drop,RG,,Shree Works,24abcde1234f1z5,9876543210,Rajkot',
+        ',6,120,,Coral drop,RG,199,,,,',
+        'RG001,1,,,,,,Other Works,BAD,,',
+      ].join('\n');
+      const res = await http()
+        .post('/admin/import/purchase-lines/preview')
+        .set(auth())
+        .attach('file', Buffer.from(csv), 'bill.csv')
+        .expect(201);
+      expect(res.body.vendors).toEqual([
+        { name: 'Shree Works', gstin: '24ABCDE1234F1Z5', phone: '9876543210', address: 'Rajkot' },
+        { name: 'Other Works', gstin: 'BAD' },
+      ]);
+      expect(res.body.lines[0]).toMatchObject({
+        unitCost: 100,
+        costCalculated: true,
+        salePrice: 120,
+        weightGrams: 4.25,
+        vendor: 0,
+        prices: [],
+      });
+      expect(res.body.lines[1]).toMatchObject({ vendor: 0, prices: [{ storefrontId: secondId, price: 199 }] });
+      expect(res.body.lines[2]).toMatchObject({ vendor: 1, errors: ['GST no. "BAD" must have 15 characters, like 24ABCDE1234F1Z5'] });
+    });
+
+    it('fills missing prices on a product import, unless a brand is marked off', async () => {
+      const csv = 'Name,Category,Fezy Fashion price,Second Brand price\nRuled ring,RG,120,\nOff ring,RG,120,off\n';
+      const res = await http().post('/admin/import/products/preview').set(auth()).attach('file', Buffer.from(csv), 'p.csv').expect(201);
+      expect(res.body.rows[0]).toMatchObject({ costPrice: 100 });
+      expect(res.body.rows[0].prices.map((p: { price: number }) => p.price).sort()).toEqual([120, 200]);
+      expect(res.body.rows[1].prices.map((p: { storefront: string }) => p.storefront)).toEqual(['Fezy Fashion']);
+    });
+
+    it('adds products only through purchases once direct adding is off', async () => {
+      await save(settings({ directProductAdd: false }));
+      await http().post('/admin/products').set(auth()).send({ name: 'Direct', categoryId }).expect(403);
+      await http()
+        .post('/admin/import/products')
+        .set(auth())
+        .attach('file', Buffer.from('Name,Category\nDirect,RG\n'), 'p.csv')
+        .expect(403);
+
+      const vendor = { name: 'Shree Works', gstin: '24abcde1234f1z5', phone: '9876543210', address: 'Rajkot' };
+      const bill = await http()
+        .post('/admin/purchases')
+        .set(auth())
+        .send({
+          supplier: vendor,
+          items: [
+            {
+              newProduct: {
+                name: 'Bought ring',
+                categoryId,
+                weightGrams: 4.25,
+                listings: [
+                  { storefrontId, price: 120 },
+                  { storefrontId: secondId, price: 200 },
+                ],
+              },
+              unitCost: 100,
+              salePrice: 120,
+              quantities: [120],
+            },
+          ],
+        })
+        .expect(201);
+      expect(bill.body.supplier).toMatchObject({ name: 'Shree Works', gstin: '24ABCDE1234F1Z5', phone: '9876543210', address: 'Rajkot' });
+      expect(bill.body.items[0]).toMatchObject({ salePrice: '120', weightGrams: '4.25' });
+      expect(await productBySearch('Bought ring')).toMatchObject({ weightGrams: '4.25', costPrice: '100', stockQuantity: 120 });
+      await save(settings());
+      await http().post('/admin/products').set(auth()).send({ name: 'Direct', categoryId }).expect(201);
+    });
+
+    it('reuses a vendor by GST no. or name and keeps details left empty', async () => {
+      const buy = (supplier: object, status = 201) =>
+        http()
+          .post('/admin/purchases')
+          .set(auth())
+          .send({ supplier, items: [{ sku: 'RG001', quantity: 1, unitCost: 50 }] })
+          .expect(status);
+      const byName = await buy({ name: 'shree works', gstin: '', phone: '9000000000' });
+      expect(byName.body.supplier).toMatchObject({ gstin: '24ABCDE1234F1Z5', phone: '9000000000', address: 'Rajkot' });
+      const otherFirm = await buy({ name: 'Shree Works', gstin: '27ABCDE1234F1Z5' });
+      expect(otherFirm.body.supplier.id).not.toBe(byName.body.supplier.id);
+      await buy({ name: 'Shree Works', gstin: '123' }, 400);
+      const vendors = await http().get('/admin/purchases/vendors').set(auth()).expect(200);
+      expect(vendors.body.filter((v: { name: string }) => v.name.toLowerCase() === 'shree works')).toHaveLength(2);
+    });
+
+    it('updates prices of a product bought again, with permission and approval', async () => {
+      const { sku } = (await productBySearch('Bought ring')).variants[0];
+      const line = (price: number) => ({
+        items: [{ sku, quantity: 1, unitCost: 110, salePrice: price, weightGrams: 9, prices: [{ storefrontId: secondId, price }] }],
+      });
+      await http().post('/admin/purchases').set(auth()).send(line(210)).expect(201);
+      const after = await productBySearch('Bought ring');
+      expect(priceOn(after, secondId)).toBe('210');
+      expect(priceOn(after, storefrontId)).toBe('120');
+      // A weight already on the product stays.
+      expect(after.weightGrams).toBe('4.25');
+
+      const clash = { items: [...line(210).items, ...line(220).items] };
+      await http().post('/admin/purchases').set(auth()).send(clash).expect(409);
+
+      const buyer = await signIn('price-buyer@test.local', ['purchases.read', 'purchases.write']);
+      const company = { 'X-Company-Id': companyId };
+      await http().post('/admin/purchases').set(buyer).set(company).send(line(230)).expect(403);
+      // The price it already sells at is no change, so no permission is needed.
+      await http().post('/admin/purchases').set(buyer).set(company).send(line(210)).expect(201);
+
+      const pricer = await signIn('pricer@test.local', ['purchases.read', 'purchases.write', 'prices.write']);
+      await http()
+        .put('/admin/approvals/rules')
+        .set(auth())
+        .send([{ action: 'product.prices' }])
+        .expect(200);
+      const held = await http().post('/admin/purchases').set(pricer).set(company).send(line(240)).expect(201);
+      expect(held.body.pricesSentForApproval).toBe(1);
+      expect(priceOn(await productBySearch('Bought ring'), secondId)).toBe('210');
+      const pending = await http().get('/admin/approvals').query({ status: 'PENDING' }).set(auth()).expect(200);
+      const request = pending.body.find((r: { action: string }) => r.action === 'product.prices');
+      await http().post(`/admin/approvals/${request.id}/approve`).set(auth()).send({}).expect(201);
+      expect(priceOn(await productBySearch('Bought ring'), secondId)).toBe('240');
+      await http().put('/admin/approvals/rules').set(auth()).send([]).expect(200);
+    });
+
+    it('keeps an empty rule as "same as the base price"', async () => {
+      const saved = await save(settings({ pricing: { baseStorefrontId: storefrontId, rules: { brands: { [secondId]: keep } } } }));
+      expect(saved.body.pricing.rules).toMatchObject({ cost: null, brands: { [secondId]: { round: { to: 0, mode: 'NEAREST' } } } });
+    });
+  });
 });

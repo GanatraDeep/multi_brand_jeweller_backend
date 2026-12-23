@@ -1,5 +1,5 @@
 import { Body, Controller, ForbiddenException, Get, OnModuleInit, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
-import { ApprovalsService } from '../approvals/approvals.service';
+import { ApprovalRequiredException, ApprovalsService } from '../approvals/approvals.service';
 import { z } from 'zod';
 import {
   AllowCentral,
@@ -12,15 +12,15 @@ import {
 } from '../common/decorators';
 import { paginationSchema } from '../common/pagination';
 import { type PaymentInput, paymentSchema } from '../common/payments';
-import { PERMISSIONS } from '../common/permissions';
+import { PERMISSIONS, type Permission } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
 import { isNewProductLine, linePieces, PurchaseInput, purchaseSchema, PurchasesService } from './purchases.service';
 
 const listSchema = paginationSchema.extend({ search: z.string().optional() });
 
-/** Products are shared by every company, so adding one needs products.write in any membership. */
-const canAddProducts = (user: AuthUser) =>
-  user.isSuperAdmin || user.memberships.some((m) => m.isCompanyAdmin || m.permissions.includes(PERMISSIONS.productsWrite));
+/** Products are shared by every company, so catalogue permissions count from any membership. */
+const holds = (user: AuthUser, permission: Permission) =>
+  user.isSuperAdmin || user.memberships.some((m) => m.isCompanyAdmin || m.permissions.includes(permission));
 
 /**
  * Reads: `X-Company-Id` or all visible companies; central bills are always listed.
@@ -44,27 +44,49 @@ export class PurchasesController implements OnModuleInit {
   @RequirePermission(PERMISSIONS.purchasesWrite)
   @AllowCentral()
   @Post()
-  create(
+  async create(
     @CompanyId() companyId: string | undefined,
     @CurrentUser() user: AuthUser,
     @Body(new ZodPipe(purchaseSchema)) body: PurchaseInput,
   ) {
     const newLines = body.items.filter(isNewProductLine);
-    if (newLines.length && !canAddProducts(user)) throw new ForbiddenException('You need permission to add products to buy a new design');
+    if (newLines.length && !holds(user, PERMISSIONS.productsWrite))
+      throw new ForbiddenException('You need permission to add products to buy a new design');
+    const priceChanges = await this.purchases.priceChanges(body);
+    if (priceChanges.length && !holds(user, PERMISSIONS.pricesWrite))
+      throw new ForbiddenException('You need permission to change prices to set a new sale price on a product you already sell');
+    const holdPrices = priceChanges.length > 0 && (await this.approvals.needsApproval(user, 'product.prices'));
     const pieces = body.items.reduce((s, i) => s + linePieces(i), 0);
     const total = body.items.reduce((s, i) => s + linePieces(i) * i.unitCost, 0);
+    const vendor = body.supplier?.name ?? body.supplierName;
     const newText = newLines.length
       ? `, new design${newLines.length === 1 ? '' : 's'}: ${newLines.map((l) => l.newProduct.name).join(', ')}`
       : '';
-    return this.approvals.gate(
+    const priceText = priceChanges.length ? `, new sale prices: ${priceChanges.map((c) => c.sku).join(', ')}` : '';
+    const purchase = await this.approvals.gate(
       user,
       'purchase.create',
       {
-        summary: `Purchase${body.supplierName ? ` from ${body.supplierName}` : ''}: ${pieces} pcs, ₹${total.toFixed(2)}${newText}`,
+        summary: `Purchase${vendor ? ` from ${vendor}` : ''}: ${pieces} pcs, ₹${total.toFixed(2)}${newText}${priceText}`,
         payload: { companyId: companyId ?? null, userId: user.id, input: body },
       },
-      () => this.purchases.create(companyId, user.id, body),
+      () => this.purchases.create(companyId, user.id, body, !holdPrices),
     );
+    if (!holdPrices) return purchase;
+    // The stock is in; only the price changes wait for the owner.
+    for (const c of priceChanges) {
+      const request = {
+        targetId: c.productId,
+        summary: `Sale price of ${c.name} (${c.sku}) from purchase ${purchase.number}: ${c.prices.map((p) => `₹${p.price}`).join(', ')}`,
+        payload: { priceOnly: c.prices },
+      };
+      await this.approvals
+        .gate(user, 'product.prices', request, () => this.purchases.setPrices(c.productId, c.prices))
+        .catch((e: unknown) => {
+          if (!(e instanceof ApprovalRequiredException)) throw e;
+        });
+    }
+    return { ...purchase, pricesSentForApproval: priceChanges.length };
   }
 
   @RequirePermission(PERMISSIONS.purchasesWrite)
@@ -82,6 +104,13 @@ export class PurchasesController implements OnModuleInit {
   @Get()
   list(@CompanyScope() scope: CompanyScopeValue, @Query(new ZodPipe(listSchema)) q: z.infer<typeof listSchema>) {
     return this.purchases.list(scope, q.page, q.pageSize, q.search);
+  }
+
+  /** Vendors saved from earlier bills, to pick from on a new one. */
+  @RequirePermission(PERMISSIONS.purchasesRead)
+  @Get('vendors')
+  vendors(@CompanyScope() scope: CompanyScopeValue) {
+    return this.purchases.vendors(scope);
   }
 
   @RequirePermission(PERMISSIONS.purchasesRead)
