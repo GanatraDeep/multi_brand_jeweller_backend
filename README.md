@@ -38,6 +38,7 @@ header, or the request host.
 | Products | `/admin/products`, `PUT /admin/products/:id/listings` | Auto SKU (RG001…), variants, images, per-brand listing |
 | Inventory | `/admin/inventory/stock`, `/admin/inventory/movements` | Quantity, value, full movement ledger |
 | Purchases | `/admin/purchases` | Stock in. Needs `X-Company-Id` |
+| Catalogue settings | `/admin/catalogue-settings` | Price rules, pieces per label, purchase-only products. Super admin edits |
 | Sales | `/admin/sales`, `POST /admin/sales/:id/cancel` | Stock out, refuses overselling. Needs `X-Company-Id` |
 | Storefront | `/store/config`, `/store/categories`, `/store/products`, `/store/products/:sku` | Public |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
