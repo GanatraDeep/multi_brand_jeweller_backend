@@ -24,6 +24,8 @@ x-api: &api
     SEED_ADMIN_PASSWORD: change-me
     # Lets "import image from link" reach images on your own computer while testing.
     ALLOW_PRIVATE_MEDIA_URLS: "true"
+    # Lets integrations call a test server on your own computer.
+    ALLOW_PRIVATE_INTEGRATION_URLS: "true"
   volumes:
     - uploads:/app/uploads
 

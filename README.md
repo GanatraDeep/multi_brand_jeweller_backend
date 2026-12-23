@@ -40,6 +40,8 @@ header, or the request host.
 | Purchases | `/admin/purchases` | Stock in. Needs `X-Company-Id` |
 | Sales | `/admin/sales`, `POST /admin/sales/:id/cancel` | Stock out, refuses overselling. Needs `X-Company-Id` |
 | Storefront | `/store/config`, `/store/categories`, `/store/products`, `/store/products/:sku` | Public |
+| Catalogues | `/admin/catalogues`, `/store/catalogues/:token` | Photo PDF and web page of an order or a draft, built in the background |
+| Integrations | `/admin/integrations` | WhatsApp or any HTTP API per event, with a playground and a sent log. Super admin only |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
 
 ## Run everything locally with Docker (Windows, macOS, Linux)

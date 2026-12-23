@@ -946,3 +946,140 @@ model CustomerCode {
 
   @@index([storefrontId, email, createdAt])
 }
+
+// ───────────────────────── Catalogues & integrations ─────────────────────────
+// These tables keep plain ids instead of relations: a catalogue or a delivery log is a snapshot that
+// outlives the order or customer it was made from.
+
+enum CatalogueStatus {
+  QUEUED
+  BUILDING
+  READY
+  FAILED
+}
+
+/// A catalogue of item photos for one customer, made from an order or from the lines of an order being taken.
+model Catalogue {
+  id            String          @id @default(uuid()) @db.Uuid
+  /// Secret for the customer's link.
+  token         String          @unique
+  companyId     String          @db.Uuid
+  storefrontId  String?         @db.Uuid
+  saleId        String?         @db.Uuid
+  title         String
+  customerName  String?
+  customerPhone String?
+  message       String?
+  /// What to show: { showPrices, showQuantity, showTotal, groupByCategory, perPage }.
+  options       Json            @default("{}")
+  /// Snapshot of the items: [{ sku, name, category, imageUrl, thumb, quantity, price }].
+  items         Json            @default("[]")
+  itemCount     Int             @default(0)
+  status        CatalogueStatus @default(QUEUED)
+  /// Items prepared so far, while building.
+  progress      Int             @default(0)
+  /// The finished PDF, split when it would be too large: [{ path, name, part, parts, pages, items, bytes }].
+  files         Json            @default("[]")
+  error         String?
+  /// Made by itself when an order reached the chosen step; sent as soon as it is ready.
+  autoSend      Boolean         @default(false)
+  views         Int             @default(0)
+  lastViewedAt  DateTime?
+  expiresAt     DateTime?
+  createdById   String?         @db.Uuid
+  startedAt     DateTime?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([saleId])
+  @@index([companyId, createdAt])
+  @@index([status])
+}
+
+/// Something that happened and that integrations may want to hear about. Written in the same transaction as the
+/// change itself, then turned into deliveries and removed by the dispatcher.
+model IntegrationEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  type      String
+  /// Ids and details of what changed, e.g. { saleId, previousStatus }.
+  payload   Json
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+/// An outside API (WhatsApp provider, CRM, any webhook) called when chosen events happen.
+model Integration {
+  id               String   @id @default(uuid()) @db.Uuid
+  name             String
+  preset           String   @default("custom")
+  isActive         Boolean  @default(false)
+  /// Event names, see src/integrations/events.ts.
+  events           String[] @default([])
+  /// Only for these brands, channels or order steps: { storefrontIds, sources, statuses }.
+  filters          Json     @default("{}")
+  method           String   @default("POST")
+  url              String
+  /// { type: NONE | BEARER | BASIC | API_KEY, … } with secrets encrypted.
+  auth             Json     @default("{}")
+  /// [{ name, value }], values may use {{placeholders}}.
+  headers          Json     @default("[]")
+  query            Json     @default("[]")
+  /// Reusable values for {{vars.name}}: [{ name, value, secret }], secret ones encrypted.
+  variables        Json     @default("[]")
+  /// JSON | FORM | TEXT | NONE
+  bodyType         String   @default("JSON")
+  body             String   @default("")
+  formFields       Json     @default("[]")
+  contentType      String?
+  signingSecretEnc String?
+  /// Text the answer must contain to count as sent, for APIs that answer 200 to everything.
+  successText      String?
+  timeoutSeconds   Int      @default(20)
+  maxRetries       Int      @default(4)
+  ratePerMinute    Int?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  deliveries IntegrationDelivery[]
+}
+
+enum DeliveryStatus {
+  QUEUED
+  SENDING
+  RETRYING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+/// One call to an integration, with what was sent and what came back. Secrets are masked in the log.
+model IntegrationDelivery {
+  id              String         @id @default(uuid()) @db.Uuid
+  integrationId   String         @db.Uuid
+  integration     Integration    @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+  event           String
+  /// Order, catalogue, invoice… the event was about, to show deliveries next to it.
+  refId           String?
+  /// What it is about, for people: "Order SO-00012".
+  summary         String         @default("")
+  /// The data the placeholders are filled from.
+  context         Json
+  status          DeliveryStatus @default(QUEUED)
+  attempts        Int            @default(0)
+  nextAttemptAt   DateTime       @default(now())
+  lastAttemptAt   DateTime?
+  request         Json?
+  responseStatus  Int?
+  responseHeaders Json?
+  responseBody    String?
+  durationMs      Int?
+  error           String?
+  createdAt       DateTime       @default(now())
+  finishedAt      DateTime?
+
+  @@index([status, nextAttemptAt])
+  @@index([integrationId, createdAt])
+  @@index([refId])
+}
