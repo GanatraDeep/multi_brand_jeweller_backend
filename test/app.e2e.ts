@@ -46,7 +46,7 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     await prisma.$executeRawUnsafe(`
       TRUNCATE "Payment","SaleItem","Sale","PurchaseItem","Purchase","StockMovement","StorefrontProduct",
       "ProductImage","ProductVariant","Product","CategoryAttribute","Category","Customer","Supplier",
-      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost","Discount","DiscountRedemption","CustomerCode" CASCADE`);
+      "Membership","StorefrontDomain","Storefront","Company","User","Counter","LabelTemplate","Role","ApprovalRequest","ApprovalRule","Invoice","InvoiceTemplate","Attendance","AttendancePunch","SalaryAdvance","AdvanceRecovery","PayslipDraft","PayrollRun","Payslip","Employee","MailRoute","MailAccount","AppSetting","OneTimeCode","StorePage","BlogPost","Discount","DiscountRedemption","CustomerCode" CASCADE`);
     await prisma.user.create({
       data: { email: 'admin@test.local', name: 'Admin', isSuperAdmin: true, passwordHash: await bcrypt.hash('secret123', 4) },
     });
@@ -849,6 +849,160 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const mine = await http().get('/admin/hr/me/attendance').set(rahul).query({ month: '2026-12' }).expect(200);
     expect(mine.body.employees[0].summary).toMatchObject({ PRESENT: 1, payableDays: 2.5 });
     expect(mine.body.employees[0].summary.estimatedPay).toBeUndefined();
+  });
+
+  it('runs payroll: rules, advances, finalise, pay, reopen, slips and reports', async () => {
+    const other = await app.get(PrismaService).company.create({ data: { name: 'Pay Co', slug: 'pay-co' } });
+    const co = { 'X-Company-Id': other.id };
+    const month = '2026-11';
+    const post = (path: string, body: object) => http().post(`/admin/hr/${path}`).set(auth()).set(co).send(body);
+
+    // Rules are the owner's to change; the defaults carry the current PF ceiling.
+    const before = await http().get('/admin/hr/payroll/settings').set(auth()).set(co).expect(200);
+    expect(before.body.companies[0]).toMatchObject({ configured: false, settings: { pf: { enabled: false, wageCeiling: 25000 } } });
+    const settings = { ...before.body.companies[0].settings, pf: { ...before.body.companies[0].settings.pf, enabled: true } };
+    await http()
+      .put('/admin/hr/payroll/settings')
+      .set(auth())
+      .send({ companyIds: [other.id], settings: { ...settings, salarySplit: [{ name: 'Basic', percent: 60 }] } })
+      .expect(400);
+    await http()
+      .put('/admin/hr/payroll/settings')
+      .set(auth())
+      .send({ companyIds: [other.id], settings })
+      .expect(200);
+
+    const meena = await post('employees', { companyId: other.id, name: 'Meena', monthlySalary: 30000 }).expect(201);
+    const arun = await post('employees', {
+      companyId: other.id,
+      name: 'Arun',
+      payProfile: { basis: 'HOURLY', hourlyRate: 100, pf: { enabled: false } },
+    }).expect(201);
+    // A company header cannot be used to write into another company.
+    await post('employees', { companyId, name: 'Sneaky' }).expect(400);
+
+    const dates = Array.from({ length: 30 }, (_, i) => `${month}-${String(i + 1).padStart(2, '0')}`);
+    const mark = (entries: object[]) => http().put('/admin/hr/attendance').set(auth()).set(co).send({ companyId: other.id, entries });
+    await mark([
+      ...dates.map((date) => ({ employeeId: meena.body.id, date, status: 'PRESENT', inTime: '10:00', outTime: '19:00' })),
+      { employeeId: arun.body.id, date: dates[0], status: 'PRESENT', inTime: '10:00', outTime: '21:00' },
+    ]).expect(200);
+
+    const advance = await post('advances', {
+      employeeId: meena.body.id,
+      date: '2026-11-05',
+      amount: 5000,
+      instalment: 2000,
+      startMonth: month,
+    }).expect(201);
+    await post(`advances/${advance.body.id}/repay`, { amount: 6000, date: '2026-11-06' }).expect(400);
+    await post(`advances/${advance.body.id}/repay`, { amount: 500, date: '2026-11-06' }).expect(201);
+    await http()
+      .put('/admin/hr/payroll/draft')
+      .set(auth())
+      .set(co)
+      .send({ employeeId: meena.body.id, month, data: { adjustments: [{ label: 'Diwali bonus', kind: 'EARNING', amount: 1000 }] } })
+      .expect(200);
+
+    const get = async () => (await http().get('/admin/hr/payroll').query({ month }).set(auth()).set(co).expect(200)).body.companies[0];
+    const slipOf = (c: { slips: { employee: { name: string } }[] }, name: string) =>
+      c.slips.find((s) => s.employee.name === name) as unknown as {
+        id: string;
+        number: string;
+        paidOn: string | null;
+        detail: Record<string, unknown>;
+      };
+    const draft = await get();
+    expect(draft.finalizedAt).toBeNull();
+    // 30,000 + 1,000 − PF 3,000 − instalment 2,000.
+    expect(slipOf(draft, 'Meena').detail).toMatchObject({ gross: 31000, totalDeductions: 5000, net: 26000 });
+    // 8 hours × 100, and 2 overtime hours × 200.
+    expect(slipOf(draft, 'Arun').detail).toMatchObject({ gross: 1200, net: 1200 });
+
+    // Two finalises at once make one payroll and recover the advance once.
+    const both = await Promise.all([post('payroll/finalize', { month }), post('payroll/finalize', { month })]);
+    expect(both.map((r) => r.status).sort()).toEqual([201, 409]);
+    const final = await get();
+    const slip = slipOf(final, 'Meena');
+    expect(slip.number).toBe(`${meena.body.code}/2026-11`);
+    const balance = async () => (await http().get('/admin/hr/advances').set(auth()).set(co).expect(200)).body[0].balance;
+    expect(await balance()).toBe(2500);
+
+    // A finalised month is locked and keeps its figures after a raise.
+    await mark([{ employeeId: meena.body.id, date: dates[0], status: 'ABSENT' }]).expect(409);
+    await http()
+      .patch(`/admin/hr/employees/${meena.body.id}`)
+      .set(auth())
+      .set(co)
+      .send({ companyId: other.id, monthlySalary: 60000 })
+      .expect(200);
+    expect(slipOf(await get(), 'Meena').detail).toMatchObject({ gross: 31000 });
+
+    const report = await http()
+      .get('/admin/hr/payroll/report')
+      .query({ from: '2026-10-01', to: '2026-12-31', group: 'month' })
+      .set(auth())
+      .set(co)
+      .expect(200);
+    expect(report.body.totals.salary).toMatchObject({
+      slips: 2,
+      gross: 32200,
+      pf: 3000,
+      advance: 2000,
+      net: 27200,
+      paid: 0,
+      employerPf: 3250,
+    });
+    expect(report.body.periods.map((p: { salary: { net: number } }) => p.salary.net)).toEqual([0, 27200, 0]);
+    expect(report.body.employees.find((e: { name: string }) => e.name === 'Meena').attendance).toMatchObject({
+      present: 30,
+      earned: 30000,
+    });
+    const oneDay = await http().get('/admin/hr/payroll/report').query({ from: dates[0], to: dates[0] }).set(auth()).set(co).expect(200);
+    expect(oneDay.body.log).toHaveLength(2);
+    expect(oneDay.body.totals.attendance).toMatchObject({ present: 2, overtimeMinutes: 120, earned: 2200 });
+    for (const path of [`payroll/report?from=2026-11-01&to=2026-11-30&group=week&format=xlsx`, `payroll?month=${month}&format=xlsx`]) {
+      const file = await http().get(`/admin/hr/${path}`).set(auth()).set(co).expect(200);
+      expect(file.headers['content-type']).toContain('spreadsheetml');
+    }
+
+    await post('payroll/pay', { slipIds: [slip.id], payment: { paidOn: '2026-12-01', method: 'BANK_TRANSFER', reference: 'UTR1' } }).expect(
+      200,
+    );
+    await post('payroll/reopen', { month }).expect(409);
+    await post('payroll/pay', { slipIds: [slip.id], payment: null }).expect(200);
+    await post('payroll/reopen', { month }).expect(200);
+    expect(await balance()).toBe(4500);
+    await post('payroll/finalize', { month }).expect(201);
+  });
+
+  it('lets staff punch in and out and see only their own slips', async () => {
+    const login = await http().post('/auth/login').send({ email: 'rahul@test.local', password: 'secret123' }).expect(200);
+    const rahul = { Authorization: `Bearer ${login.body.accessToken}` };
+    const prisma = app.get(PrismaService);
+    const me = await prisma.employee.findFirstOrThrow({ where: { name: 'Rahul' } });
+    const start = await http().get('/admin/hr/me/punch').set(rahul).expect(200);
+    expect(start.body).toMatchObject({ linked: true, punchedIn: false });
+    const taps = await Promise.all([http().post('/admin/hr/me/punch').set(rahul), http().post('/admin/hr/me/punch').set(rahul)]);
+    expect(taps.map((r) => r.status).sort()).toEqual([200, 409]);
+
+    // Pretend the punch in was five hours ago, on whichever day that was.
+    const inAt = new Date(Date.now() - 5 * 3_600_000);
+    const date = new Date(new Date(inAt.getTime() + 330 * 60_000).toISOString().slice(0, 10));
+    const inTime = new Date(inAt.getTime() + 330 * 60_000).toISOString().slice(11, 16);
+    await prisma.attendance.deleteMany({ where: { employeeId: me.id, date } });
+    await prisma.attendancePunch.updateMany({ where: { employeeId: me.id }, data: { at: inAt, date } });
+    await prisma.attendance.create({ data: { employeeId: me.id, date, status: 'PRESENT', inTime, source: 'punch' } });
+    const out = await http().post('/admin/hr/me/punch').set(rahul).expect(200);
+    expect(out.body).toMatchObject({ punchedIn: false, date: date.toISOString().slice(0, 10), inTime });
+    expect(out.body.punches.map((p: { kind: string }) => p.kind)).toEqual(['IN', 'OUT']);
+    expect(await prisma.attendance.findFirst({ where: { employeeId: me.id, date } })).toMatchObject({ status: 'PRESENT' });
+
+    expect((await http().get('/admin/hr/me/payslips').set(rahul).expect(200)).body).toEqual([]);
+    await http().get('/admin/hr/payroll').query({ month: '2026-11' }).set(rahul).expect(403);
+    await http().get('/admin/hr/advances').set(rahul).expect(403);
+    const anySlip = await prisma.payslip.findFirstOrThrow();
+    await http().get(`/admin/hr/payroll/slips/${anySlip.id}`).set(rahul).expect(403);
   });
 
   it("uses other tax schemes and the brand's invoice template", async () => {
