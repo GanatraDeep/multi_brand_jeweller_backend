@@ -31,6 +31,8 @@ model Company {
   /// Printed on invoices: bank account, UPI id.
   bankDetails   String?
   invoiceTerms  String?
+  /// Email each invoice to the customer as soon as it is raised, with the order Excel (PRD §21).
+  invoiceAutoEmail Boolean @default(false)
   /// HSN code printed on invoice lines (7117: imitation jewellery).
   hsnCode       String   @default("7117")
   /// How tax works for this company: { scheme: GST | CUSTOM | NONE, registrationLabel, documentTitle, components: [{ name, rate }] }.

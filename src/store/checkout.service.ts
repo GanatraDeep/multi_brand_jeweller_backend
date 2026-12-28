@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { round2 } from '../common/money';
 import type { Customer, Prisma } from '../generated/prisma/client';
 import { emailLayout, MailService } from '../mail/mail.service';
+import { OrderMailer } from '../mail/order-mailer';
 import { PrismaService } from '../prisma/prisma.service';
 import { redeemOffers } from '../sales/order-pricing';
 import { SalesService } from '../sales/sales.service';
@@ -68,6 +69,7 @@ export class CheckoutService {
     private readonly cart: CartService,
     private readonly sales: SalesService,
     private readonly mail: MailService,
+    private readonly orderMailer: OrderMailer,
   ) {}
 
   /** Orders and coupon uses of a customer, for first-order and per-customer limits. */
@@ -296,7 +298,26 @@ export class CheckoutService {
       },
       orderNote: details.orderNote,
       shippingNote: details.shipping.note,
+      canCancel: canCancel(details.selfCancel, sale),
+      cancelReason: sale.status === 'CANCELLED' ? (/Cancelled: (?:by customer: )?(.+)$/m.exec(sale.notes ?? '')?.[1] ?? null) : null,
     };
+  }
+
+  /** The shopper cancels their own order before it is processed; stock goes back and both sides hear of it. */
+  async cancel(sf: Store, accessToken: string, reason: string) {
+    const sale = await this.prisma.sale.findFirst({ where: { storefrontId: sf.id, accessToken } });
+    if (!sale) throw new NotFoundException();
+    const rules = checkoutDetails(sf.settings).selfCancel;
+    if (sale.status === 'CANCELLED') throw new ConflictException('This order is already cancelled');
+    if (!canCancel(rules, sale))
+      throw new ConflictException(
+        rules.enabled
+          ? 'This order is already being prepared. Please contact the store to cancel it.'
+          : 'Please contact the store to cancel this order.',
+      );
+    await this.sales.cancel(sale.companyId, null, sale.id, `by customer: ${reason}`);
+    this.orderMailer.notify(sale.id, `Cancelled at your request: ${reason}`);
+    return this.view(sf, accessToken);
   }
 
   /** Records a Razorpay payment once its signature checks out. Safe to call twice. */
@@ -355,4 +376,16 @@ export class CheckoutService {
       items: s.items.map((i) => `${i.quantity} × ${i.productName}`),
     }));
   }
+}
+
+const CANCEL_STEPS = ['CREATED', 'PROCESSING', 'VERIFIED'] as const;
+
+function canCancel(
+  rules: { enabled: boolean; until: (typeof CANCEL_STEPS)[number]; paid: boolean },
+  sale: { status: string; amountPaid: unknown },
+) {
+  if (!rules.enabled || sale.status === 'CANCELLED') return false;
+  const at = CANCEL_STEPS.indexOf(sale.status as (typeof CANCEL_STEPS)[number]);
+  if (at < 0 || at > CANCEL_STEPS.indexOf(rules.until)) return false;
+  return rules.paid || Number(sale.amountPaid) <= 0;
 }

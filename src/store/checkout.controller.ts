@@ -124,6 +124,16 @@ export class CheckoutController {
     return this.checkout.view(await this.storefront(h), token);
   }
 
+  @Post('orders/:token/cancel')
+  @HttpCode(200)
+  async cancel(
+    @Headers() h: StoreHeaders,
+    @Param('token') token: string,
+    @Body(new ZodPipe(z.object({ reason: z.string().trim().min(2).max(300) }))) body: { reason: string },
+  ) {
+    return this.checkout.cancel(await this.storefront(h), token, body.reason);
+  }
+
   @Post('orders/:token/razorpay')
   @HttpCode(200)
   async razorpay(

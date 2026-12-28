@@ -62,6 +62,15 @@ export const checkoutSettingsSchema = z.object({
     .default({ enabled: false, keyId: '' }),
   /** Shown on the order page, e.g. "We confirm every order on WhatsApp before dispatch." */
   orderNote: z.string().trim().max(400).default(''),
+  /** Shoppers cancel their own order from the order page while it has not moved past `until` (PRD §53). */
+  selfCancel: z
+    .object({
+      enabled: z.boolean().default(true),
+      until: z.enum(['CREATED', 'PROCESSING', 'VERIFIED']).default('CREATED'),
+      /** Also when money was paid online; the store then refunds it by hand. */
+      paid: z.boolean().default(false),
+    })
+    .default({ enabled: true, until: 'CREATED', paid: false }),
 });
 export type CheckoutSettingsInput = z.infer<typeof checkoutSettingsSchema>;
 

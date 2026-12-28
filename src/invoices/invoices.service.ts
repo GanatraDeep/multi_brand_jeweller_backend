@@ -1,4 +1,5 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import writeXlsxFile, { type Row } from 'write-excel-file/node';
 import { z } from 'zod';
 import { type CompanyScopeValue, companyWhere } from '../common/decorators';
 import { round2 } from '../common/money';
@@ -7,7 +8,10 @@ import type { Prisma } from '../generated/prisma/client';
 import { recordEvent } from '../integrations/events';
 import { nextCounter } from '../prisma/counters';
 import { PrismaService } from '../prisma/prisma.service';
+import { emailLayout, MailService } from '../mail/mail.service';
 import { addressText } from '../sales/address';
+import { orderSheets } from '../sales/order-workbook';
+import type { TaxLine } from './tax';
 import { ensureBuiltIns } from './invoice-templates.controller';
 import { readTemplateSettings } from './invoice-template';
 import { computeTax, readTaxConfig } from './tax';
@@ -101,7 +105,12 @@ const withStatus = <T extends { onHold: boolean; sale: { paymentStatus: string; 
 
 @Injectable()
 export class InvoicesService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(InvoicesService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly mail: MailService,
+  ) {}
 
   /** Raises the tax invoice for an order, numbered per company per financial year (INV/26-27/00001). */
   async create(companyId: string, userId: string, input: CreateInvoiceInput) {
@@ -170,7 +179,115 @@ export class InvoicesService {
       await recordEvent(tx, 'invoice.created', { invoiceId: invoice.id, saleId: sale.id });
       return invoice.id;
     });
-    return this.get({ companyIds: [companyId] }, id);
+    const invoice = await this.get({ companyIds: [companyId] }, id);
+    await this.autoEmail(invoice, userId);
+    return invoice;
+  }
+
+  /** Brands that ask for it email every new invoice to the customer straight away (PRD §21). */
+  private async autoEmail(inv: Invoice, userId: string) {
+    const company = await this.prisma.company.findUnique({ where: { id: inv.companyId }, select: { invoiceAutoEmail: true } });
+    const to = (inv.billTo as { email?: string | null }).email;
+    if (!company?.invoiceAutoEmail || !to) return;
+    try {
+      await this.email(inv, {}, userId, true);
+    } catch (e) {
+      const why = (e as Error).message;
+      this.logger.warn(`Invoice ${inv.number} was not emailed: ${why}`);
+      await this.logEmail(inv.sale.id, userId, `Invoice ${inv.number} could not be emailed to ${to}: ${why}`);
+    }
+  }
+
+  /** Emails the invoice from the invoices mailbox, with the invoice and order Excel attached. */
+  async email(inv: Invoice, body: { to?: string; message?: string }, userId: string, auto = false) {
+    const billTo = inv.billTo as { name: string; email?: string | null };
+    const to = body.to ?? billTo.email;
+    if (!to) throw new BadRequestException('This customer has no email. Enter one to send the invoice.');
+    const seller = inv.seller as { brand?: string; name: string };
+    const brand = inv.brand?.name ?? seller.brand ?? seller.name;
+    const inr = (n: number) => `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const lines = [
+      `Hi ${billTo.name},`,
+      body.message?.trim() || `Thank you for your order ${inv.sale.number}. Your invoice ${inv.number} is attached.`,
+      `Invoice total: ${inr(Number(inv.total))}. Paid: ${inr(Number(inv.sale.amountPaid))}. Balance due: ${inr(inv.amountDue)}.`,
+      ...inv.sale.items.map((i) => `• ${i.productName} × ${i.quantity}: ${inr(Number(i.lineTotal))}`),
+      'The attached Excel has the invoice, your details and every item with its photo.',
+    ];
+    const content = emailLayout({ brand, heading: `${inv.title} ${inv.number}`, lines, footer: `Sent by ${brand}.` });
+    await this.mail.send('INVOICES', {
+      to,
+      subject: `${inv.title} ${inv.number} from ${brand}`,
+      ...content,
+      attachments: [{ filename: invoiceFileName(inv.number), content: await this.workbook(inv) }],
+    });
+    await this.logEmail(inv.sale.id, userId, `Invoice ${inv.number} ${auto ? 'emailed automatically' : 'emailed'} to ${to}`);
+    return { sent: true, to };
+  }
+
+  /** The invoice with its tax per item, then the order sheets: customer details and every item with its photo. */
+  async workbook(inv: Invoice) {
+    const rate = Number(inv.taxRate);
+    const lines: Row[] = inv.sale.items.map((i, n) => {
+      const t = splitInclusive(Number(i.lineTotal), rate);
+      return [
+        n + 1,
+        i.sku,
+        i.productName,
+        i.quantity,
+        Number(i.unitPrice),
+        Number(i.discount),
+        t.taxableValue,
+        t.tax,
+        Number(i.lineTotal),
+      ].map((value) => ({ value }));
+    });
+    const billTo = inv.billTo as { name: string; gstin?: string | null };
+    const taxes = inv.taxes as unknown as TaxLine[];
+    const head = (cells: string[]): Row => cells.map((value) => ({ value, fontWeight: 'bold' as const, backgroundColor: '#F3EBDD' }));
+    const [order, items] = await orderSheets(this.prisma, inv.sale.id);
+    return writeXlsxFile([
+      {
+        sheet: 'Invoice',
+        data: [
+          head([
+            'Invoice',
+            'Date',
+            'Order',
+            'Bill to',
+            'Tax number',
+            'Taxable value',
+            ...taxes.map((t) => `${t.name} ${t.rate}%`),
+            'Total',
+            'Paid',
+            'Due',
+            'Status',
+          ]),
+          [
+            inv.number,
+            inv.invoiceDate,
+            inv.sale.number,
+            billTo.name,
+            billTo.gstin ?? '',
+            Number(inv.taxableValue),
+            ...taxes.map((t) => t.amount),
+            Number(inv.total),
+            Number(inv.sale.amountPaid),
+            inv.amountDue,
+            inv.status,
+          ].map((value) => ({ value })),
+        ],
+        dateFormat: 'dd/mm/yyyy',
+        columns: Array.from({ length: 10 + taxes.length }, () => ({ width: 16 })),
+      },
+      order,
+      items,
+      {
+        sheet: 'Tax by item',
+        data: [head(['#', 'SKU', 'Item', 'Qty', 'Rate', 'Discount', 'Taxable value', `Tax ${rate}%`, 'Amount']), ...lines],
+        columns: [{ width: 5 }, { width: 14 }, { width: 34 }, ...Array.from({ length: 6 }, () => ({ width: 14 }))],
+        stickyRowsCount: 1,
+      },
+    ]).toBuffer();
   }
 
   async list(scope: CompanyScopeValue, q: z.infer<typeof invoiceQuerySchema>) {
@@ -226,3 +343,7 @@ export class InvoicesService {
     return this.get({ companyIds: [companyId] }, id);
   }
 }
+
+type Invoice = Awaited<ReturnType<InvoicesService['get']>>;
+
+export const invoiceFileName = (number: string) => `${number.replaceAll('/', '-')}.xlsx`;

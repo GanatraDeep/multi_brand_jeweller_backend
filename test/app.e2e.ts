@@ -10,7 +10,7 @@ import request from 'supertest';
 import { createHmac } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readSheet } from 'read-excel-file/node';
@@ -2088,5 +2088,166 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       .send({ token, items: [{ sku, quantity: 1 }] })
       .expect(200);
     expect(next.body.token).not.toBe(token);
+  });
+
+  it('emails invoices on their own with the order Excel, photos included, and gives the order Excel', async () => {
+    const outbox = MailService.outbox;
+    // A product with a photo stored by us.
+    const dir = join(process.env.UPLOAD_DIR as string, 'media-test');
+    mkdirSync(dir, { recursive: true });
+    await sharp({ create: { width: 300, height: 200, channels: 3, background: '#c9a24a' } })
+      .jpeg()
+      .toFile(join(dir, 'ring.jpg'));
+    const ring = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Photo ring', categoryId, costPrice: 100, trackStock: false, listings: [{ storefrontId, price: 700, moq: 1 }] })
+      .expect(201);
+    await app.get(PrismaService).productImage.create({ data: { productId: ring.body.id, url: '/media/media-test/ring.jpg' } });
+
+    const order = (email = 'kavya@test.local') =>
+      http()
+        .post('/admin/sales')
+        .set(auth())
+        .set({ 'X-Company-Id': companyId })
+        .send({
+          storefrontId,
+          customer: { name: 'Kavya Desai', email, phone: '9825099999' },
+          items: [{ sku: ring.body.sku, quantity: 2 }],
+        })
+        .expect(201);
+    const hasPhoto = (b: Buffer) => b.includes(Buffer.from('xl/media/'));
+
+    // Off: raising an invoice sends nothing.
+    const before = outbox.length;
+    const first = await order();
+    await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: first.body.id }).expect(201);
+    expect(outbox.length).toBe(before);
+
+    await http().patch(`/admin/companies/${companyId}`).set(auth()).send({ invoiceAutoEmail: true }).expect(200);
+    const second = await order();
+    const inv = await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: second.body.id }).expect(201);
+    const mail = outbox.at(-1)!;
+    expect(mail).toMatchObject({ purpose: 'INVOICES', to: 'kavya@test.local' });
+    expect(mail.subject).toContain(inv.body.number);
+    const attached = mail.attachments![0].content as Buffer;
+    expect(hasPhoto(attached)).toBe(true);
+    const items = await readSheet(attached, 'Items');
+    expect(items[0]).toEqual(['#', 'Photo', 'SKU', 'Item', 'Variant', 'Category', 'Qty', 'Rate', 'Discount', 'Amount']);
+    expect(items[1]).toEqual(expect.arrayContaining([ring.body.sku, 'Photo ring', 2]));
+    const info = Object.fromEntries((await readSheet(attached, 'Order')).slice(1));
+    expect(info).toMatchObject({ Order: second.body.number, Customer: 'Kavya Desai', Phone: '9825099999', Email: 'kavya@test.local' });
+    const timeline = await http().get(`/admin/sales/${second.body.id}`).set(auth()).expect(200);
+    expect(timeline.body.events.at(-1).note).toBe(`Invoice ${inv.body.number} emailed automatically to kavya@test.local`);
+
+    // No email address: the invoice is still raised, and nothing goes out.
+    const count = outbox.length;
+    const third = await http()
+      .post('/admin/sales')
+      .set(auth())
+      .set({ 'X-Company-Id': companyId })
+      .send({ storefrontId, customer: { name: 'No Mail' }, items: [{ sku: ring.body.sku, quantity: 1 }] })
+      .expect(201);
+    await http().post('/admin/invoices').set(auth()).send({ companyId, saleId: third.body.id }).expect(201);
+    expect(outbox.length).toBe(count);
+    await http().patch(`/admin/companies/${companyId}`).set(auth()).send({ invoiceAutoEmail: false }).expect(200);
+
+    const file = await http()
+      .get(`/admin/sales/${second.body.id}/xlsx`)
+      .set(auth())
+      .buffer()
+      .parse((res, done) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (d: Buffer) => chunks.push(d)).on('end', () => done(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+    expect(file.headers['content-disposition']).toContain(`Order-${second.body.number}.xlsx`);
+    expect(hasPhoto(file.body)).toBe(true);
+  });
+
+  it('lets shoppers cancel their own order before it is processed', async () => {
+    const store = () => ({ 'X-Storefront-Host': 'fezy.test' });
+    const earring = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Cancel studs', categoryId, costPrice: 50, listings: [{ storefrontId, price: 400, moq: 1 }] })
+      .expect(201);
+    const sku = earring.body.sku as string;
+    await app.get(PrismaService).productVariant.updateMany({ where: { sku }, data: { stockQuantity: 10 } });
+    const settingsUrl = `/admin/storefronts/${storefrontId}/checkout`;
+    const { body: settings } = await http().get(settingsUrl).set(auth()).expect(200);
+    expect(settings.selfCancel).toEqual({ enabled: true, until: 'CREATED', paid: false });
+    // Plain cash on delivery, no advance paid online.
+    await http()
+      .put(settingsUrl)
+      .set(auth())
+      .send({ ...settings, cod: { ...settings.cod, enabled: true, advanceType: 'NONE', advanceValue: 0 } })
+      .expect(200);
+    const place = () =>
+      http()
+        .post('/store/checkout')
+        .set(store())
+        .send({
+          items: [{ sku, quantity: 2 }],
+          contact: { name: 'Nisha Rao', email: 'nisha@test.local', phone: '9825077777' },
+          address: { line1: '4 Ring Road', city: 'Surat', state: 'Gujarat', pincode: '395002' },
+          paymentMethod: 'COD',
+        })
+        .expect(201);
+    const stock = async () => (await app.get(PrismaService).productVariant.findFirstOrThrow({ where: { sku } })).stockQuantity;
+
+    const a = await place();
+    expect(await stock()).toBe(8);
+    const token = a.body.order.token;
+    expect((await http().get(`/store/orders/${token}`).set(store()).expect(200)).body.canCancel).toBe(true);
+    await http().post(`/store/orders/${token}/cancel`).set(store()).send({ reason: '' }).expect(400);
+    const cancelled = await http()
+      .post(`/store/orders/${token}/cancel`)
+      .set(store())
+      .send({ reason: 'Ordered the wrong size' })
+      .expect(200);
+    expect(cancelled.body).toMatchObject({ status: 'CANCELLED', canCancel: false, cancelReason: 'Ordered the wrong size' });
+    expect(await stock()).toBe(10);
+    await http().post(`/store/orders/${token}/cancel`).set(store()).send({ reason: 'again' }).expect(409);
+    const sale = await app.get(PrismaService).sale.findFirstOrThrow({ where: { accessToken: token }, include: { events: true } });
+    expect(sale.events.at(-1)).toMatchObject({ status: 'CANCELLED', note: 'Cancelled by customer: Ordered the wrong size' });
+
+    // Once the store starts on it, only the store can cancel.
+    const b = await place();
+    await http()
+      .patch(
+        `/admin/sales/${b.body.order.id ?? (await app.get(PrismaService).sale.findFirstOrThrow({ where: { accessToken: b.body.order.token } })).id}/status`,
+      )
+      .set(auth())
+      .set({ 'X-Company-Id': companyId })
+      .send({ status: 'PROCESSING' })
+      .expect(200);
+    expect((await http().get(`/store/orders/${b.body.order.token}`).set(store()).expect(200)).body.canCancel).toBe(false);
+    await http().post(`/store/orders/${b.body.order.token}/cancel`).set(store()).send({ reason: 'Changed my mind' }).expect(409);
+    // Unless the brand allows it a step longer.
+    await http()
+      .put(settingsUrl)
+      .set(auth())
+      .send({
+        ...settings,
+        cod: { ...settings.cod, enabled: true, advanceType: 'NONE', advanceValue: 0 },
+        selfCancel: { enabled: true, until: 'PROCESSING', paid: false },
+      })
+      .expect(200);
+    await http().post(`/store/orders/${b.body.order.token}/cancel`).set(store()).send({ reason: 'Changed my mind' }).expect(200);
+    // Or switched off entirely.
+    await http()
+      .put(settingsUrl)
+      .set(auth())
+      .send({
+        ...settings,
+        cod: { ...settings.cod, enabled: true, advanceType: 'NONE', advanceValue: 0 },
+        selfCancel: { enabled: false, until: 'CREATED', paid: false },
+      })
+      .expect(200);
+    const c = await place();
+    expect((await http().get(`/store/orders/${c.body.order.token}`).set(store()).expect(200)).body.canCancel).toBe(false);
+    await http().post(`/store/orders/${c.body.order.token}/cancel`).set(store()).send({ reason: 'No' }).expect(409);
+    await http().put(settingsUrl).set(auth()).send(settings).expect(200);
   });
 });

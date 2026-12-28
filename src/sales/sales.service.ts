@@ -382,15 +382,28 @@ export class SalesService {
   }
 
   /** Cancels a sale and returns its stock. */
-  cancel(companyId: string, userId: string, id: string, reason?: string) {
+  cancel(companyId: string, userId: string | null, id: string, reason?: string) {
     return this.prisma.$transaction(async (tx) => {
       const sale = await tx.sale.findFirst({ where: { id, companyId }, include: { items: true } });
       if (!sale) throw new NotFoundException();
       if (sale.status === 'CANCELLED') throw new ConflictException('Sale is already cancelled');
-      await this.inventory.moveMany(tx, 'in', sale.items, { type: 'SALE_CANCELLED', saleId: sale.id, note: reason, createdById: userId });
+      await this.inventory.moveMany(tx, 'in', sale.items, {
+        type: 'SALE_CANCELLED',
+        saleId: sale.id,
+        note: reason,
+        createdById: userId ?? undefined,
+      });
       await tx.sale.update({
         where: { id },
         data: { status: 'CANCELLED', notes: reason ? `${sale.notes ?? ''}\nCancelled: ${reason}`.trim() : sale.notes },
+      });
+      await tx.saleEvent.create({
+        data: {
+          saleId: id,
+          status: 'CANCELLED',
+          userId,
+          note: reason ? (reason.startsWith('by ') ? `Cancelled ${reason}` : `Cancelled: ${reason}`) : null,
+        },
       });
       await recordEvent(tx, 'order.cancelled', { saleId: id, previousStatus: sale.status, reason });
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });

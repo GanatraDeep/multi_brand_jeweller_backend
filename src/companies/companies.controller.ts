@@ -24,6 +24,7 @@ const companySchema = z.object({
   hsnCode: z.string().max(10).optional(),
   bankDetails: z.string().max(500).nullable().optional(),
   invoiceTerms: z.string().max(1000).nullable().optional(),
+  invoiceAutoEmail: z.boolean().optional(),
   isActive: z.boolean().optional(),
 });
 

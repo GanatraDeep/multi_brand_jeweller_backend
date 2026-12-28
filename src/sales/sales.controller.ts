@@ -1,4 +1,8 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, Res } from '@nestjs/common';
+import type { Response } from 'express';
+import writeXlsxFile from 'write-excel-file/node';
+import { PrismaService } from '../prisma/prisma.service';
+import { orderSheets } from './order-workbook';
 import { z } from 'zod';
 import { AuthUser, CompanyId, CompanyScope, type CompanyScopeValue, CurrentUser, RequirePermission } from '../common/decorators';
 import { type PaymentInput, paymentSchema } from '../common/payments';
@@ -32,6 +36,7 @@ export class SalesController {
   constructor(
     private readonly sales: SalesService,
     private readonly orderMailer: OrderMailer,
+    private readonly prisma: PrismaService,
   ) {}
 
   @RequirePermission(PERMISSIONS.salesWrite)
@@ -106,6 +111,17 @@ export class SalesController {
   @Get('summary')
   summary(@CompanyScope() scope: CompanyScopeValue, @Query(new ZodPipe(saleSummarySchema)) q: SaleSummaryQuery) {
     return this.sales.summary(scope, q);
+  }
+
+  /** The order as Excel: customer and order details, and every item with its photo (PRD §22). */
+  @RequirePermission(PERMISSIONS.salesRead)
+  @Get(':id/xlsx')
+  async xlsx(@CompanyScope() scope: CompanyScopeValue, @Param('id', ParseUUIDPipe) id: string, @Res() res: Response) {
+    const sale = await this.sales.get(scope, id);
+    const buf = await writeXlsxFile(await orderSheets(this.prisma, sale.id)).toBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="Order-${sale.number}.xlsx"`);
+    res.send(buf);
   }
 
   @RequirePermission(PERMISSIONS.salesRead)
