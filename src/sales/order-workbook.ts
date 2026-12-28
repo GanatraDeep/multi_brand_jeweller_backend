@@ -9,7 +9,17 @@ import { addressText } from './address';
 
 const head = (cells: string[]): Row => cells.map((value) => ({ value, fontWeight: 'bold' as const, backgroundColor: '#F3EBDD' }));
 const CHANNEL: Record<string, string> = { ERP: 'Staff order', WEBSITE: 'Website', DESKTOP_APP: 'App', PHONE: 'Phone' };
-const label = (value: string) => ({ value, fontWeight: 'bold' as const, color: '#6B6259' });
+const label = (value: string) => ({ value, fontWeight: 'bold' as const, color: '#6B6259', alignVertical: 'top' as const });
+const MONEY = new Set(['Subtotal', 'Discount', 'Delivery', 'Total', 'Paid', 'Due']);
+const METHOD: Record<string, string> = {
+  CASH: 'Cash',
+  UPI: 'UPI',
+  BANK_TRANSFER: 'Bank transfer',
+  CARD: 'Card',
+  CREDIT: 'Credit',
+  OTHER: 'Other',
+};
+const words = (s: string) => s.charAt(0) + s.slice(1).toLowerCase().replaceAll('_', ' ');
 /** Shown size of a photo in the sheet, in pixels. */
 const PHOTO = 72;
 const ROW_HEIGHT = 58; // points, a little more than the photo
@@ -82,7 +92,7 @@ export async function orderSheets(prisma: PrismaService, saleId: string): Promis
     ['Date', sale.saleDate],
     ['Brand', sale.storefront?.name ?? sale.company.name],
     ['Channel', CHANNEL[sale.source] ?? sale.source],
-    ['Status', sale.status.charAt(0) + sale.status.slice(1).toLowerCase().replaceAll('_', ' ')],
+    ['Status', words(sale.status)],
     ['Invoice', sale.invoice?.number ?? null],
     ['Customer', c?.name ?? 'Walk-in customer'],
     ['Phone', c?.phone ?? null],
@@ -98,7 +108,15 @@ export async function orderSheets(prisma: PrismaService, saleId: string): Promis
     ['Total', n(sale.total)],
     ['Paid', n(sale.amountPaid)],
     ['Due', due],
-    ['Payment', sale.paymentMethod ? `${sale.paymentStatus} · ${sale.paymentMethod}` : sale.paymentStatus],
+    [
+      'Payment',
+      [
+        words(sale.paymentStatus),
+        sale.isCod ? 'Cash on delivery' : sale.paymentMethod && (METHOD[sale.paymentMethod] ?? sale.paymentMethod),
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    ],
     ['Notes', sale.notes ?? null],
   ];
 
@@ -134,7 +152,13 @@ export async function orderSheets(prisma: PrismaService, saleId: string): Promis
   return [
     {
       sheet: 'Order',
-      data: [head(['Order details', '']), ...info.map(([k, v]) => [label(k), { value: v, wrap: true }] as Row)],
+      data: [
+        head(['Order details', '']),
+        ...info.map(
+          ([k, v]) =>
+            [label(k), { value: v, wrap: true, align: 'left', alignVertical: 'top', ...(MONEY.has(k) && { format: '#,##0.00' }) }] as Row,
+        ),
+      ],
       columns: [{ width: 20 }, { width: 60 }],
       dateFormat: 'dd/mm/yyyy',
     },
