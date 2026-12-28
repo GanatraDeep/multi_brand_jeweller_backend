@@ -39,6 +39,11 @@ export const EVENTS = {
     description: 'A payment was recorded against a purchase bill.',
     about: ['payment', 'purchase', 'supplier'],
   },
+  'payment.reminder': {
+    label: 'Payment reminder',
+    description: 'Someone sent a payment reminder to a customer who owes money, or the reminder schedule did.',
+    about: ['customer', 'reminder'],
+  },
 } as const;
 
 export type EventName = keyof typeof EVENTS;
@@ -58,6 +63,9 @@ export interface EventPayload {
   integrationId?: string;
   phone?: string;
   message?: string;
+  /** payment.reminder: who owes, how much and for which bills. */
+  customerId?: string;
+  reminder?: { due: number; oldestDays: number; bills: { number: string; date: string; days: number; due: number }[] };
 }
 
 /**
@@ -108,6 +116,17 @@ export function sampleContext(event: EventName) {
       gstin: '',
     },
     payment: { amount: 1000, method: 'UPI', reference: 'UPI-123456' },
+    reminder: {
+      due: 28500,
+      billCount: 2,
+      oldestDays: 45,
+      message: 'Hi Riya Shah, ₹28,500 is due on 2 bills. Please pay at your earliest. Thank you!',
+      billList: 'SO-00031 · ₹18,500 · 45 days\nSO-00042 · ₹10,000 · 12 days',
+      bills: [
+        { number: 'SO-00031', date: '2026-11-08', days: 45, due: 18500 },
+        { number: 'SO-00042', date: '2026-12-11', days: 12, due: 10000 },
+      ],
+    },
     invoice: { number: 'INV/26-27/00042', title: 'Tax invoice', date: '2026-12-23T10:30:00.000Z', total: 2010 },
     purchase: { number: 'PUR-00007', date: '2026-12-23T10:30:00.000Z', total: 48000, paid: 20000, due: 28000, itemCount: 40 },
     supplier: { name: 'Rajkot Casting Works', phone: '', phoneLocal: '', countryCode: '91', email: '' },

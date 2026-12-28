@@ -1,6 +1,20 @@
-import { Body, Controller, Get, Headers, HttpCode, NotFoundException, Param, Patch, Post, type RawBodyRequest, Req } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Query,
+  type RawBodyRequest,
+  Req,
+} from '@nestjs/common';
 import type { Request } from 'express';
 import { z } from 'zod';
+import { CartsService } from '../carts/carts.service';
 import { Public } from '../common/decorators';
 import { ZodPipe } from '../common/zod.pipe';
 import { PrismaService } from '../prisma/prisma.service';
@@ -23,6 +37,11 @@ const quoteSchema = z.object({
   paymentMethod: checkoutSchema.shape.paymentMethod.optional(),
   /** At checkout, so first-order and per-customer limits are checked before the order is placed. */
   email: z.email().max(120).optional(),
+});
+const cartSyncSchema = z.object({
+  token: z.string().trim().max(60).optional(),
+  items: z.array(z.object({ sku: z.string().trim().min(1).max(60), quantity: z.number().int().min(1).max(999) })).max(100),
+  code: z.string().trim().max(30).nullable().optional(),
 });
 const emailSchema = z.object({ email: z.email().max(120) });
 const verifySchema = z.object({
@@ -52,6 +71,7 @@ export class CheckoutController {
     private readonly checkout: CheckoutService,
     private readonly customers: CustomerAuthService,
     private readonly prisma: PrismaService,
+    private readonly carts: CartsService,
   ) {}
 
   private async storefront(h: StoreHeaders) {
@@ -76,6 +96,23 @@ export class CheckoutController {
           })
         : null);
     return this.checkout.quote(sf, body.items, body.code, body.paymentMethod, customer);
+  }
+
+  /** The shopper's saved cart: their own when signed in (merged with this browser's), or this browser's. */
+  @Get('cart')
+  async cart(@Headers() h: StoreHeaders, @Query('token') token?: string) {
+    const sf = await this.storefront(h);
+    const customer = await this.customers.fromHeader(sf, h.authorization);
+    return this.carts.load(sf, token?.slice(0, 60), customer?.id);
+  }
+
+  /** Saves the bag after every change, so it follows the shopper and the admin can see it. */
+  @Post('cart')
+  @HttpCode(200)
+  async saveCart(@Headers() h: StoreHeaders, @Body(new ZodPipe(cartSyncSchema)) body: z.infer<typeof cartSyncSchema>) {
+    const sf = await this.storefront(h);
+    const customer = await this.customers.fromHeader(sf, h.authorization);
+    return this.carts.sync(sf, body.token, customer?.id, body.items, body.code);
   }
 
   @Post('checkout')

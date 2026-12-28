@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sampleContext } from './events';
+import { type EventName, sampleContext } from './events';
 import { integrationSchema } from './integration.schemas';
 import { PRESETS } from './presets';
 import { buildRequest, checkTemplates, type RequestConfig } from './request-builder';
@@ -20,7 +20,7 @@ describe('presets', () => {
   it.each(PRESETS.map((p) => [p.key, p] as const))('%s can be saved and sends a valid request', (_key, preset) => {
     const config = filled(preset);
     expect(() => checkTemplates(config)).not.toThrow();
-    const context = sampleContext('catalogue.send') as Record<string, unknown>;
+    const context = sampleContext((preset.config.events?.[0] as EventName | undefined) ?? 'catalogue.send') as Record<string, unknown>;
     const request = buildRequest(config, context, 'delivery-1');
     if (config.bodyType === 'JSON') expect(() => JSON.parse(String(request.body))).not.toThrow();
     expect(String(request.body)).not.toContain('{{');

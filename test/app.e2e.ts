@@ -2027,4 +2027,66 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       .expect(200);
     expect(paid.body).toMatchObject({ paymentStatus: 'PARTIAL', amountPaid: 200, due: 800, payNow: 0, pay: { razorpay: null } });
   });
+
+  it('saves website carts and shows active, abandoned and ordered carts to the admin', async () => {
+    const store = () => ({ 'X-Storefront-Host': 'fezy.test' });
+    const bangle = await http()
+      .post('/admin/products')
+      .set(auth())
+      .send({ name: 'Cart bangle', categoryId, costPrice: 100, trackStock: false, listings: [{ storefrontId, price: 300, moq: 1 }] })
+      .expect(201);
+    const sku = bangle.body.sku as string;
+
+    expect((await http().post('/store/cart').set(store()).send({ items: [] }).expect(200)).body).toEqual({ token: null });
+    const saved = await http()
+      .post('/store/cart')
+      .set(store())
+      .send({ items: [{ sku, quantity: 2 }] })
+      .expect(200);
+    const token = saved.body.token as string;
+    expect(token).toMatch(/^[\w-]{20,}$/);
+    const loaded = await http().get('/store/cart').query({ token }).set(store()).expect(200);
+    expect(loaded.body).toMatchObject({ token, items: [{ sku, name: 'Cart bangle', price: 300, quantity: 2 }] });
+
+    const active = await http().get('/admin/carts').query({ state: 'active' }).set(auth()).expect(200);
+    expect(active.body.items[0]).toMatchObject({ state: 'active', itemCount: 2, value: 600, customer: null });
+
+    // A day without changes makes it abandoned.
+    await app.get(PrismaService).cart.update({ where: { token }, data: { lastActivityAt: new Date(Date.now() - 30 * 3600_000) } });
+    const abandoned = await http().get('/admin/carts').query({ state: 'abandoned' }).set(auth()).expect(200);
+    expect(abandoned.body.items.map((c: { id: string }) => c.id)).toContain(active.body.items[0].id);
+    const insights = await http().get('/admin/carts/insights').set(auth()).expect(200);
+    expect(insights.body.abandoned).toMatchObject({ count: 1, value: 600 });
+    expect(insights.body.products[0]).toMatchObject({ sku, carts: 1, abandoned: 1, ordered: 0, conversion: 0 });
+
+    // Changing the bag brings it back; placing the order keeps the cart as history.
+    await http()
+      .post('/store/cart')
+      .set(store())
+      .send({ token, items: [{ sku, quantity: 1 }] })
+      .expect(200);
+    await http()
+      .post('/store/checkout')
+      .set(store())
+      .send({
+        items: [{ sku, quantity: 1 }],
+        paymentMethod: 'UPI',
+        cartToken: token,
+        contact: { name: 'Cart Shopper', email: 'cart@example.com', phone: '9825011111' },
+        address: { line1: '1 Station Road', city: 'Rajkot', state: 'Gujarat', pincode: '360001' },
+      })
+      .expect(201);
+    const ordered = await http().get('/admin/carts').query({ state: 'ordered' }).set(auth()).expect(200);
+    const cart = ordered.body.items.find((c: { id: string }) => c.id === active.body.items[0].id);
+    expect(cart).toMatchObject({ state: 'ordered', customer: { name: 'Cart Shopper' }, sale: { number: expect.any(String) } });
+    const detail = await http().get(`/admin/carts/${cart.id}`).set(auth()).expect(200);
+    expect(detail.body.items).toMatchObject([{ sku, name: 'Cart bangle', quantity: 1, unitPrice: 300 }]);
+    // The next change starts a new cart.
+    const next = await http()
+      .post('/store/cart')
+      .set(store())
+      .send({ token, items: [{ sku, quantity: 1 }] })
+      .expect(200);
+    expect(next.body.token).not.toBe(token);
+  });
 });

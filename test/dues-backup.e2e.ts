@@ -18,6 +18,7 @@ import { BackupService } from '../src/backup/backup.service';
 import { maintenance } from '../src/backup/maintenance';
 import { MailService } from '../src/mail/mail.service';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { RemindersService } from '../src/reminders/reminders.service';
 
 const dbUrl = process.env.TEST_DATABASE_URL;
 const PASSWORD = 'secret123';
@@ -182,6 +183,82 @@ describe.skipIf(!dbUrl)('Dues, dashboard and backups', () => {
     expect(rows.at(-1)).toEqual(['Total', null, 3, null, 600, 500.3, 0, 300, 1400.3]);
     await http().get('/admin/reports/dues/customers').set('Authorization', `Bearer ${staffToken}`).expect(200);
     await http().get('/admin/reports/dues/suppliers').set('Authorization', `Bearer ${staffToken}`).expect(403);
+  });
+
+  it('sends payment reminders by email and WhatsApp, and on a schedule', async () => {
+    const asha = await prisma.customer.findFirstOrThrow({ where: { phone: '9800000001' } });
+    await prisma.customer.update({ where: { id: asha.id }, data: { email: 'asha@example.com' } });
+    // No mail account yet: the email fails and says why, WhatsApp is skipped without an integration.
+    const failed = await http()
+      .post('/admin/reminders/send')
+      .set(auth())
+      .send({ customerIds: [asha.id], channels: ['EMAIL', 'WHATSAPP'] })
+      .expect(200);
+    expect(failed.body[0]).toMatchObject({ name: asha.name, due: 1100.3 });
+    expect(failed.body[0].channels.map((c: { status: string }) => c.status)).toEqual(['FAILED', 'SKIPPED']);
+
+    await http()
+      .post('/admin/mail/accounts')
+      .set(auth())
+      .send({
+        name: 'Accounts',
+        provider: 'HOSTINGER',
+        username: 'accounts@fezy.in',
+        password: 'pw',
+        fromName: 'Fezy',
+        fromEmail: 'accounts@fezy.in',
+      })
+      .expect(201);
+    await prisma.integration.create({
+      data: { name: 'WhatsApp', isActive: true, events: ['payment.reminder'], url: 'https://wa.example.com/send' },
+    });
+    const before = MailService.outbox.length;
+    const sent = await http()
+      .post('/admin/reminders/send')
+      .set(auth())
+      .send({ customerIds: [asha.id], channels: ['EMAIL', 'WHATSAPP'], message: 'Dear {name}, {due} is due on {count} bills:\n{bills}' })
+      .expect(200);
+    expect(sent.body[0].channels).toMatchObject([
+      { channel: 'EMAIL', status: 'SENT', to: 'asha@example.com' },
+      { channel: 'WHATSAPP', status: 'QUEUED', to: '9800000001' },
+    ]);
+    const mail = MailService.outbox[before];
+    expect(mail).toMatchObject({ purpose: 'INVOICES', to: 'asha@example.com' });
+    expect(mail.text).toContain('₹1,100.3 is due on 2 bills');
+    expect(mail.text).toContain('SO-2 · ₹500.3 · 45 days');
+    const event = await prisma.integrationEvent.findFirstOrThrow({ where: { type: 'payment.reminder' } });
+    expect(event.payload).toMatchObject({ customerId: asha.id, reminder: { due: 1100.3, oldestDays: 45 } });
+
+    // The dues report shows when each customer was last reminded.
+    const { body: dues } = await http().get('/admin/reports/dues/customers').set(auth()).expect(200);
+    expect(dues.items[0]).toMatchObject({ reminders: 2 });
+    expect(dues.items[0].lastRemindedAt).toBeTruthy();
+    const { body: log } = await http().get('/admin/reminders').query({ customerId: asha.id }).set(auth()).expect(200);
+    expect(log.map((r: { status: string }) => r.status).sort()).toEqual(['FAILED', 'QUEUED', 'SENT']);
+    // Staff with sales access but no write permission can't send.
+    await http()
+      .post('/admin/reminders/send')
+      .set('Authorization', `Bearer ${staffToken}`)
+      .send({ customerIds: [asha.id], channels: ['EMAIL'] })
+      .expect(403);
+
+    // The schedule skips anyone reminded recently, and reminds them again once enough days pass.
+    const settings = { auto: { enabled: true, everyDays: 7, minDays: 30, minAmount: 100, channels: ['EMAIL'] } };
+    const saved = await http().put('/admin/reminders/settings').set(auth()).send(settings).expect(200);
+    expect(saved.body.message).toContain('{name}');
+    const reminders = app.get(RemindersService);
+    expect(await reminders.runSchedule()).toEqual([]);
+    const later = await reminders.runSchedule(new Date(Date.now() + 8 * 86400000));
+    expect(later.map((r) => [r.name, r.due])).toEqual([[asha.name, 500.3]]);
+    expect(await prisma.paymentReminder.count({ where: { auto: true, status: 'SENT' } })).toBe(1);
+    // Leave the database as the backup tests expect it.
+    await prisma.integrationDelivery.deleteMany();
+    await prisma.integrationEvent.deleteMany();
+    await prisma.integration.deleteMany();
+    await prisma.paymentReminder.deleteMany();
+    await prisma.mailAccount.deleteMany();
+    await prisma.appSetting.deleteMany({ where: { key: 'paymentReminders' } });
+    await prisma.customer.update({ where: { id: asha.id }, data: { email: null } });
   });
 
   it('gives the dashboard totals that match its chart, and the previous period', async () => {

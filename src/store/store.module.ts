@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
+import { CartsController } from '../carts/carts.controller';
+import { CartsService } from '../carts/carts.service';
 import { SalesModule } from '../sales/sales.module';
 import { StorefrontsModule } from '../storefronts/storefronts.module';
 import { CartService } from './cart.service';
@@ -22,8 +24,8 @@ import { StoreController } from './store.controller';
       }),
     }),
   ],
-  controllers: [StoreController, CheckoutController],
-  providers: [CartService, CheckoutService, CustomerAuthService],
+  controllers: [StoreController, CheckoutController, CartsController],
+  providers: [CartService, CartsService, CheckoutService, CustomerAuthService],
   exports: [CartService],
 })
 export class StoreModule {}

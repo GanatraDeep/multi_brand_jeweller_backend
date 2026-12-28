@@ -19,6 +19,7 @@ import { InvoicesModule } from './invoices/invoices.module';
 import { HrModule } from './hr/hr.module';
 import { MailModule } from './mail/mail.module';
 import { PayrollModule } from './payroll/payroll.module';
+import { RemindersModule } from './reminders/reminders.module';
 import { ReportsModule } from './reports/reports.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProductsModule } from './products/products.module';
@@ -53,6 +54,7 @@ import { UsersModule } from './users/users.module';
     ApprovalsModule,
     ImportsModule,
     ReportsModule,
+    RemindersModule,
     InvoicesModule,
     HrModule,
     PayrollModule,

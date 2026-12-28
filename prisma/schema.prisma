@@ -93,6 +93,7 @@ model Storefront {
   posts            BlogPost[]
   discounts        Discount[]
   customerCodes    CustomerCode[]
+  carts            Cart[]
   affiliateProgram AffiliateProgram?
   affiliates       Affiliate[]
   affiliateRates   AffiliateRate[]
@@ -264,6 +265,7 @@ model ProductVariant {
   stockMovements StockMovement[]
   purchaseItems  PurchaseItem[]
   saleItems      SaleItem[]
+  cartItems      CartItem[]
 
   @@index([productId])
 }
@@ -379,6 +381,8 @@ model Customer {
   storefront  Storefront?          @relation(fields: [storefrontId], references: [id])
   sales       Sale[]
   redemptions DiscountRedemption[]
+  carts       Cart[]
+  reminders   PaymentReminder[]
 
   @@index([companyId])
   @@index([phone])
@@ -531,6 +535,7 @@ model Sale {
   invoice     Invoice?
   redemptions DiscountRedemption[]
   referral    AffiliateReferral?
+  cart        Cart?
 
   @@unique([companyId, number])
   @@index([saleDate])
@@ -1510,4 +1515,85 @@ model AffiliateWithdrawal {
 
   @@index([affiliateId, createdAt])
   @@index([status, createdAt])
+}
+
+// ───────────────────────── Website carts ─────────────────────────
+
+enum CartStatus {
+  OPEN
+  ORDERED
+}
+
+/// A shopper's bag on one website, saved so it follows a signed-in customer across devices and
+/// so the admin can see carts, abandoned carts and what people consider buying (PRD §38, §40).
+model Cart {
+  id             String     @id @default(uuid()) @db.Uuid
+  storefrontId   String     @db.Uuid
+  /// Kept in the shopper's browser; identifies a guest's cart.
+  token          String     @unique
+  customerId     String?    @db.Uuid
+  status         CartStatus @default(OPEN)
+  saleId         String?    @unique @db.Uuid
+  code           String?
+  itemCount      Int        @default(0)
+  /// Bag value at today's prices when it last changed, before offers.
+  value          Decimal    @default(0) @db.Decimal(12, 2)
+  lastActivityAt DateTime   @default(now())
+  orderedAt      DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  storefront Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  customer   Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  sale       Sale?      @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  items      CartItem[]
+
+  @@index([storefrontId, status, lastActivityAt])
+  @@index([customerId])
+}
+
+model CartItem {
+  id        String   @id @default(uuid()) @db.Uuid
+  cartId    String   @db.Uuid
+  variantId String   @db.Uuid
+  quantity  Int
+  /// Price per piece on the website when it was last saved.
+  unitPrice Decimal  @db.Decimal(12, 2)
+  addedAt   DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  cart    Cart           @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, variantId])
+  @@index([variantId])
+}
+
+// ───────────────────────── Payment reminders ─────────────────────────
+
+enum ReminderChannel {
+  EMAIL
+  WHATSAPP
+}
+
+/// A payment reminder sent to a customer who owes money (PRD §20), by staff or by the schedule.
+model PaymentReminder {
+  id         String          @id @default(uuid()) @db.Uuid
+  customerId String          @db.Uuid
+  channel    ReminderChannel
+  /// Amount owed when it was sent.
+  amount     Decimal         @db.Decimal(12, 2)
+  billCount  Int
+  /// Sent by the schedule rather than by a person.
+  auto       Boolean         @default(false)
+  /// SENT, QUEUED (handed to a WhatsApp integration) or FAILED.
+  status     String
+  error      String?
+  sentTo     String?
+  sentById   String?         @db.Uuid
+  createdAt  DateTime        @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, createdAt])
 }
