@@ -24,7 +24,23 @@ The frontend repo deploys the storefront and admin to the same server the same w
 | `staging-api.<domain>`, `staging-admin.<domain>` | staging API and admin |
 | `staging-shop.<domain>/?brand=<slug>` | staging storefront for any brand |
 
-## One-time setup
+## Quick setup (one command)
+
+1. At the domain's DNS, remove any parked `A`/`AAAA`/`CNAME` records for `@` and `www`, then add two `A` records
+   pointing to the VPS IP: `@` and `*`.
+2. On the VPS as root:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/GanatraDeep/multi_brand_jeweller_backend/main/deploy/scripts/setup-vps.sh -o setup-vps.sh
+   bash setup-vps.sh --check                       # shows what is on the server, changes nothing
+   bash setup-vps.sh example.com owner@example.com
+   ```
+
+This does steps 3, 4 and 6 below for production, building the images on the server. Run it again to deploy the newest
+`main` by hand. For automatic deploys from GitHub, continue with
+step 5; `bash setup-vps.sh --github <VPS_IP>` prints the four secrets it asks for.
+
+## One-time setup, step by step
 
 ### 1. Buy and prepare the VPS
 
@@ -53,8 +69,8 @@ KEY
 ```
 
 This installs Docker, the firewall (only 22/80/443 open), fail2ban and automatic security updates, creates the
-`deploy` user, the `/opt/jeweller` folders and a nightly backup job, and turns off SSH password login.
-Make sure you can still log in with your own SSH key before closing the root session.
+`deploy` user, the `/opt/jeweller` folders and a nightly backup job. SSH password login is turned off only once root has
+an SSH key of its own: add yours with `ssh-copy-id root@<VPS_IP>` and run the script again.
 
 ### 4. Create the environment files (as `deploy`)
 
