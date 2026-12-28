@@ -1,0 +1,90 @@
+# Local full stack on your computer (Docker Desktop), built from source.
+#
+# Clone both repos side by side:
+#   projects/
+#   ├── multi_brand_jeweller_backend   ← run commands here
+#   └── multi_brand_jeweller_frontend
+#
+#   docker compose up --build        (first run takes a few minutes)
+#
+# Admin:       http://localhost:5173          (admin@example.com / change-me)
+# Storefronts: http://fezy-fashion.localhost:3001, http://yamiluxe.localhost:3001, …
+# API:         http://localhost:3000/health
+#
+# Reset everything (deletes the local database): docker compose down -v
+name: jeweller-local
+
+x-api: &api
+  build: .
+  environment:
+    DATABASE_URL: postgresql://jeweller:jeweller@postgres:5432/jeweller
+    JWT_SECRET: local-dev-secret-not-for-production
+    CORS_ORIGINS: http://localhost:5173
+    SEED_ADMIN_EMAIL: admin@example.com
+    SEED_ADMIN_PASSWORD: change-me
+    # Lets "import image from link" reach images on your own computer while testing.
+    ALLOW_PRIVATE_MEDIA_URLS: "true"
+    # Lets integrations call a test server on your own computer.
+    ALLOW_PRIVATE_INTEGRATION_URLS: "true"
+  volumes:
+    - uploads:/app/uploads
+    - backups:/app/backups
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: jeweller
+      POSTGRES_USER: jeweller
+      POSTGRES_PASSWORD: jeweller
+    ports:
+      - "5432:5432" # so you can open the database with pgAdmin/DBeaver
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jeweller -d jeweller"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Applies migrations, then seeds the super admin, the four brands and starter categories (safe to re-run).
+  migrate:
+    <<: *api
+    command: ["sh", "-c", "node_modules/.bin/prisma migrate deploy && node dist/prisma/seed.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *api
+    ports:
+      - "3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  storefront:
+    build:
+      context: ../multi_brand_jeweller_frontend
+      dockerfile: apps/storefront/Dockerfile
+    environment:
+      API_URL: http://api:3000
+      ALLOW_BRAND_OVERRIDE: "true"
+    ports:
+      - "3001:3000"
+    depends_on: [api]
+
+  admin:
+    build:
+      context: ../multi_brand_jeweller_frontend
+      dockerfile: apps/admin/Dockerfile
+    environment:
+      API_URL: http://localhost:3000 # the browser calls the API directly
+    ports:
+      - "5173:80"
+    depends_on: [api]
+
+volumes:
+  pgdata:
+  uploads:
+  backups:

@@ -1,0 +1,54 @@
+# Edge proxy for every environment. Runs with host networking and reaches the
+# app containers on their 127.0.0.1 ports (see deploy/docker-compose.yml).
+{
+	email {$ACME_EMAIL}
+	# Brand domains get certificates on first visit, but only if the API knows the domain.
+	on_demand_tls {
+		ask http://127.0.0.1:3000/store/domain-check
+	}
+}
+
+(common) {
+	encode zstd gzip
+	header -Server
+}
+
+# ── Production ──
+api.{$MAIN_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:3000
+}
+
+admin.{$MAIN_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:3002
+}
+
+# ── Staging ──
+staging-api.{$MAIN_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:3100
+}
+
+staging-admin.{$MAIN_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:3102
+}
+
+# One staging domain for every brand: https://staging-shop.<domain>/?brand=yamiluxe
+staging-shop.{$MAIN_DOMAIN} {
+	import common
+	reverse_proxy 127.0.0.1:3101
+}
+
+# ── Every other domain is a brand storefront (production) ──
+# Adding a brand: create it in the admin with its domain, point the domain's DNS at this server. Done.
+https:// {
+	import common
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:3001 {
+		header_up X-Forwarded-Host {host}
+	}
+}
