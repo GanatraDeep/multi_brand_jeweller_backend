@@ -40,6 +40,8 @@ export const checkoutSchema = z.object({
       .regex(/^\d{6}$/, 'Enter a 6-digit PIN code'),
   }),
   note: z.string().trim().max(500).optional(),
+  /** The saved cart this order comes from; it is kept as history once the order is placed. */
+  cartToken: z.string().trim().max(60).optional(),
 });
 export type CheckoutInput = z.infer<typeof checkoutSchema>;
 
@@ -191,6 +193,11 @@ export class CheckoutService {
         afterCreate: async (tx, created) => {
           if (razorpay) await tx.sale.update({ where: { id: created.id }, data: { paymentRef: razorpay.orderId } });
           await redeemOffers(tx, applied, created);
+          if (input.cartToken)
+            await tx.cart.updateMany({
+              where: { token: input.cartToken, storefrontId: sf.id, status: 'OPEN' },
+              data: { status: 'ORDERED', saleId: created.id, orderedAt: new Date(), customerId: customer.id, lastActivityAt: new Date() },
+            });
         },
       },
     );
