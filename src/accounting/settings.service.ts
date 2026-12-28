@@ -6,7 +6,7 @@ import type { Prisma } from '../generated/prisma/client';
 import { addDays, istDay } from '../payroll/dates';
 import { PrismaService } from '../prisma/prisma.service';
 import { BooksAccess } from './access';
-import { GROUPS, METHOD_KEYS, readChart } from './chart';
+import { GROUPS, METHOD_KEYS, OWN_ACCOUNTS, readChart, SHARED_ACCOUNTS } from './chart';
 import { lockBooks } from './posting';
 import { BooksReports, yearOf, yearRange } from './reports.service';
 import { BooksSync } from './sync.service';
@@ -86,11 +86,13 @@ export class BooksSettings {
       readChart(this.prisma),
     ]);
     const order = Object.keys(GROUPS);
+    const place = new Map([...Object.keys(OWN_ACCOUNTS), ...Object.keys(SHARED_ACCOUNTS)].map((k, i) => [k, i]));
+    // Report order, then book by book, then the software's own accounts before the added ones.
+    const rank = (a: (typeof accounts)[number]) =>
+      order.indexOf(a.group) * 1e6 + (a.bookId ? ids.indexOf(a.bookId) : 0) * 1e3 + (place.get(a.key?.split(':')[0] ?? '') ?? 999);
     return {
       books,
-      accounts: accounts
-        .map(({ _count, ...a }) => ({ ...a, inUse: _count.lines > 0 }))
-        .sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)),
+      accounts: accounts.sort((a, b) => rank(a) - rank(b)).map(({ _count, ...a }) => ({ ...a, inUse: _count.lines > 0 })),
       groups: Object.entries(GROUPS).map(([key, g]) => ({ key, ...g, canAdd: (OPEN_GROUPS as readonly string[]).includes(key) })),
       methods: Object.fromEntries(chart.books.filter((b) => ids.includes(b.id)).map((b) => [b.id, b.methods])),
       today: istDay(),

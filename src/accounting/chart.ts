@@ -89,7 +89,7 @@ export const SHARED_ACCOUNTS = {
 export type SharedAccount = keyof typeof SHARED_ACCOUNTS;
 
 /** Every set of books starts with its own cash, bank and online-payment accounts. */
-const OWN_ACCOUNTS = { cash: 'Cash in hand', bank: 'Bank account', gateway: 'Online payments (Razorpay)' } as const;
+export const OWN_ACCOUNTS = { cash: 'Cash in hand', bank: 'Bank account', gateway: 'Online payments (Razorpay)' } as const;
 
 /** Payment methods as recorded on orders and bills, plus Razorpay, which is stored as "Other". */
 export const METHOD_KEYS = ['CASH', 'UPI', 'BANK_TRANSFER', 'CARD', 'RAZORPAY', 'OTHER'] as const;

@@ -201,7 +201,9 @@ export class BankService {
     ]);
     const until = last ? day(last.date) : istDay();
     const candidates = await this.open(this.prisma, accountId);
-    const upTo = candidates.filter((c) => c.date <= until);
+    // Entries from before the first statement cleared on statements nobody uploaded, so they are not waiting for one.
+    const since = first ? day(first.date) : '';
+    const upTo = candidates.filter((c) => c.date >= since && c.date <= until);
     const [book] = await this.prisma.$queryRaw<{ total: string | null }[]>`
       SELECT SUM(l.debit - l.credit) AS total FROM "JournalLine" l JOIN "JournalEntry" e ON e.id = l."entryId"
       WHERE l."accountId" = ${accountId}::uuid AND e.date <= ${until}::date`;
@@ -218,7 +220,7 @@ export class BankService {
         statementBalance: statement,
         openBank: { count: openLines._count, amount: openBank },
         openBooks: { count: upTo.length, amount: openBooks },
-        /** What stays unexplained once every open line on both sides is counted: usually a missing opening balance. */
+        /** What stays unexplained once every open line on both sides is counted: how far apart the two were before the first statement. */
         difference: statement === null ? null : round2(statement - (bookBalance - openBooks + openBank)),
       },
       batches: batches.map((b) => ({ ...b, lines: Number(b.lines), from: day(b.from), to: day(b.to) })),

@@ -348,13 +348,20 @@ export class VouchersService {
   private async view(books: BookView[], rows: Prisma.VoucherGetPayload<{ include: typeof include }>[]) {
     const names = await nameParties(
       this.prisma,
-      rows.flatMap((v) => (v.partyType && v.partyId ? [{ type: v.partyType, id: v.partyId }] : [])),
+      rows.flatMap((v) => [
+        ...(v.partyType && v.partyId ? [{ type: v.partyType, id: v.partyId }] : []),
+        ...linesOf(v).flatMap((l) => (l.party ? [l.party] : [])),
+      ]),
     );
     return rows.map(({ payments, partyType, partyId, ...v }) => {
       const paid = sum(payments.map((p) => Number(p.amount)));
       const who = partyType && partyId ? { type: partyType, id: partyId } : null;
       return {
         ...v,
+        data: {
+          ...(v.data as Prisma.JsonObject),
+          lines: linesOf(v).map((l) => ({ ...l, party: l.party && { ...l.party, name: names.get(partyKey(l.party)) ?? '' } })),
+        },
         date: day(v.date),
         amount: Number(v.amount),
         book: { id: v.bookId, name: books.find((b) => b.id === v.bookId)?.name ?? '' },
@@ -365,6 +372,9 @@ export class VouchersService {
     });
   }
 }
+
+const linesOf = (v: { data: Prisma.JsonValue }) =>
+  (v.data as unknown as { lines?: { accountId: string; amount: number; memo?: string; party?: Party | null }[] }).lines ?? [];
 
 const include = {
   payments: { where: { voidedAt: null }, select: { id: true, number: true, date: true, amount: true, reference: true } },

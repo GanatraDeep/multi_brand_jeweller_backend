@@ -117,15 +117,18 @@ export class BooksReports {
       .filter((s) => s.rows.length);
   }
 
-  /** Profit and loss for a period, beside the equally long period before it. */
+  /** Profit and loss for a period, beside the period before it, or the same days last year for a year so far. */
   async profitAndLoss(user: AuthUser, book: string | undefined, from: string, to: string) {
     const books = await this.books(user, book);
     const length = Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000) + 1;
     // Whole months compare with whole months, whatever their number of days.
     const months = from.endsWith('-01') && addDays(to, 1).endsWith('-01') ? monthsBetween(from, to).length : 0;
-    const previous = months
-      ? { from: `${addMonths(from.slice(0, 7), -months)}-01`, to: addDays(from, -1) }
-      : { from: addDays(from, -length), to: addDays(from, -1) };
+    const lastYear = (d: string) => addDays(`${Number(addDays(d, 1).slice(0, 4)) - 1}${addDays(d, 1).slice(4)}`, -1);
+    const previous = from.endsWith('-04-01')
+      ? { from: `${Number(from.slice(0, 4)) - 1}-04-01`, to: lastYear(to) }
+      : months
+        ? { from: `${addMonths(from.slice(0, 7), -months)}-01`, to: addDays(from, -1) }
+        : { from: addDays(from, -length), to: addDays(from, -1) };
     const [now, before, accounts] = await Promise.all([
       this.sums(books, from, to),
       this.sums(books, previous.from, previous.to),
