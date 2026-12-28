@@ -1,5 +1,6 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
+import { billGst, GST_MODES } from '../accounting/gst';
 import { CompanyScopeValue, companyOrCentralWhere } from '../common/decorators';
 import { round2 } from '../common/money';
 import type { Prisma } from '../generated/prisma/client';
@@ -80,6 +81,18 @@ export const purchaseSchema = z.object({
   amountPaid: z.number().min(0).default(0),
   paymentMethod: paymentMethodSchema.optional(),
   notes: z.string().optional(),
+  /** The vendor's own bill number. */
+  billNumber: z.string().trim().max(60).optional(),
+  /** GST on the bill: inside the item costs, or added on top of them. */
+  gst: z
+    .object({
+      mode: z.enum(GST_MODES),
+      rate: z.number().min(0).max(40),
+      interState: z.boolean().default(false),
+      /** Whose GST number is on the bill; needed on a central purchase. */
+      companyId: z.uuid().optional(),
+    })
+    .optional(),
 });
 export type PurchaseInput = z.infer<typeof purchaseSchema>;
 
@@ -142,7 +155,11 @@ export class PurchasesService {
       }
       if (applyPrices) for (const [productId, p] of prices) await setPricesInTx(tx, productId, p);
       if (!lines.length) throw new ConflictException('A purchase needs at least one piece');
-      const total = round2(lines.reduce((s, l) => s + Number(l.lineTotal), 0));
+      const subtotal = round2(lines.reduce((s, l) => s + Number(l.lineTotal), 0));
+      const hasGst = !!input.gst && input.gst.mode !== 'NONE' && input.gst.rate > 0;
+      const gstCompanyId = hasGst ? (input.gst!.companyId ?? companyId) : undefined;
+      if (hasGst && !gstCompanyId) throw new BadRequestException('Choose whose GST number is on this bill');
+      const { total, tax } = billGst(subtotal, hasGst ? input.gst!.mode : 'NONE', input.gst?.rate ?? 0);
       const seq = await nextCounter(tx, central ? 'purchase:central' : `purchase:${companyId}`);
 
       const purchase = await tx.purchase.create({
@@ -151,8 +168,16 @@ export class PurchasesService {
           number: `${central ? 'CPUR' : 'PUR'}-${String(seq).padStart(5, '0')}`,
           supplierId,
           purchaseDate: input.purchaseDate,
-          subtotal: total,
+          subtotal,
           total,
+          billNumber: input.billNumber || undefined,
+          ...(hasGst && {
+            gstMode: input.gst!.mode,
+            gstRate: input.gst!.rate,
+            gstInterState: input.gst!.interState,
+            gstAmount: tax,
+            gstCompanyId,
+          }),
           amountPaid: input.amountPaid,
           paymentStatus: paymentStatusFor(total, input.amountPaid),
           paymentMethod: input.paymentMethod,
@@ -329,6 +354,7 @@ const withCentral = (scope: CompanyScopeValue): CompanyScopeValue => ({ ...scope
 
 const purchaseInclude = {
   company: { select: { id: true, name: true } },
+  gstCompany: { select: { id: true, name: true } },
   supplier: true,
   createdBy: { select: { id: true, name: true } },
   items: { include: { variant: { select: { sku: true, product: { select: { name: true } } } } } },

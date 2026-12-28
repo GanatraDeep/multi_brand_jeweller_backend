@@ -94,10 +94,10 @@ export class ReportsService {
         FROM "Purchase" p WHERE p."purchaseDate" >= ${start} AND p."purchaseDate" < ${end} ${pf}`,
       this.prisma.$queryRaw<{ method: string; amount: string }[]>`
         SELECT pay.method, SUM(pay.amount) AS amount FROM "Payment" pay
-        WHERE pay."saleId" IS NOT NULL AND pay."paidAt" >= ${start} AND pay."paidAt" < ${end} ${payS} GROUP BY pay.method`,
+        WHERE pay.method <> 'NOTE' AND pay."saleId" IS NOT NULL AND pay."paidAt" >= ${start} AND pay."paidAt" < ${end} ${payS} GROUP BY pay.method`,
       this.prisma.$queryRaw<{ method: string; amount: string }[]>`
         SELECT pay.method, SUM(pay.amount) AS amount FROM "Payment" pay
-        WHERE pay."purchaseId" IS NOT NULL AND pay."paidAt" >= ${start} AND pay."paidAt" < ${end} ${payP} GROUP BY pay.method`,
+        WHERE pay.method <> 'NOTE' AND pay."purchaseId" IS NOT NULL AND pay."paidAt" >= ${start} AND pay."paidAt" < ${end} ${payP} GROUP BY pay.method`,
       this.prisma.$queryRaw<{ fy: string; all: string }[]>`
         SELECT COALESCE(SUM(s.total - s."amountPaid") FILTER (WHERE s."saleDate" >= ${fy}),0) AS fy,
                COALESCE(SUM(s.total - s."amountPaid"),0) AS all
@@ -128,7 +128,7 @@ export class ReportsService {
         SELECT c.id, c.name,
           COALESCE((SELECT SUM(s.total) FROM "Sale" s WHERE s."companyId" = c.id AND s.status <> 'CANCELLED' AND s."saleDate" >= ${start} AND s."saleDate" < ${end}),0) AS sales,
           (SELECT COUNT(*) FROM "Sale" s WHERE s."companyId" = c.id AND s.status <> 'CANCELLED' AND s."saleDate" >= ${start} AND s."saleDate" < ${end}) AS orders,
-          COALESCE((SELECT SUM(pay.amount) FROM "Payment" pay WHERE pay."companyId" = c.id AND pay."saleId" IS NOT NULL AND pay."paidAt" >= ${start} AND pay."paidAt" < ${end}),0) AS collected,
+          COALESCE((SELECT SUM(pay.amount) FROM "Payment" pay WHERE pay."companyId" = c.id AND pay.method <> 'NOTE' AND pay."saleId" IS NOT NULL AND pay."paidAt" >= ${start} AND pay."paidAt" < ${end}),0) AS collected,
           COALESCE((SELECT SUM(s.total - s."amountPaid") FROM "Sale" s WHERE s."companyId" = c.id AND s.status <> 'CANCELLED' AND s."saleDate" < ${end}),0) AS receivable
         FROM "Company" c WHERE true ${scope.companyIds ? Prisma.sql`AND c.id IN (${uuidList(scope.companyIds)})` : Prisma.empty}
         ORDER BY c.name`,

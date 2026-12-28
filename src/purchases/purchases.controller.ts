@@ -1,4 +1,5 @@
 import { Body, Controller, ForbiddenException, Get, OnModuleInit, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { billGst } from '../accounting/gst';
 import { ApprovalRequiredException, ApprovalsService } from '../approvals/approvals.service';
 import { z } from 'zod';
 import {
@@ -57,7 +58,8 @@ export class PurchasesController implements OnModuleInit {
       throw new ForbiddenException('You need permission to change prices to set a new sale price on a product you already sell');
     const holdPrices = priceChanges.length > 0 && (await this.approvals.needsApproval(user, 'product.prices'));
     const pieces = body.items.reduce((s, i) => s + linePieces(i), 0);
-    const total = body.items.reduce((s, i) => s + linePieces(i) * i.unitCost, 0);
+    const items = body.items.reduce((s, i) => s + linePieces(i) * i.unitCost, 0);
+    const { total } = billGst(items, body.gst?.mode ?? 'NONE', body.gst?.rate ?? 0);
     const vendor = body.supplier?.name ?? body.supplierName;
     const newText = newLines.length
       ? `, new design${newLines.length === 1 ? '' : 's'}: ${newLines.map((l) => l.newProduct.name).join(', ')}`

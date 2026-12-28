@@ -394,9 +394,13 @@ export class SalesService {
   /** Cancels a sale and returns its stock. */
   cancel(companyId: string, userId: string | null, id: string, reason?: string) {
     return this.prisma.$transaction(async (tx) => {
+      // Locked, so a credit note can't be raised on it at the same moment.
+      await tx.$queryRaw`SELECT id FROM "Sale" WHERE id = ${id}::uuid FOR UPDATE`;
       const sale = await tx.sale.findFirst({ where: { id, companyId }, include: { items: true } });
       if (!sale) throw new NotFoundException();
       if (sale.status === 'CANCELLED') throw new ConflictException('Sale is already cancelled');
+      if (await tx.accountingNote.count({ where: { saleId: id } }))
+        throw new ConflictException('This order has a credit note. Raise another one for the rest instead of cancelling.');
       await this.inventory.moveMany(tx, 'in', sale.items, {
         type: 'SALE_CANCELLED',
         saleId: sale.id,

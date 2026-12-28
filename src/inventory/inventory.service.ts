@@ -10,6 +10,7 @@ export interface StockChange {
   unitCost?: number;
   purchaseId?: string;
   saleId?: string;
+  noteId?: string;
   note?: string;
   createdById?: string;
 }

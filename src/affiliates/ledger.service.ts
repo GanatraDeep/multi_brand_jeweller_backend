@@ -161,6 +161,32 @@ export class AffiliateLedger implements OnApplicationBootstrap, OnModuleDestroy 
     await this.releaseOne(tx, ref.id);
   }
 
+  /** Takes back commission on goods a customer returned. `share` is the part of the order's items that came back. */
+  async reduceForReturn(tx: Db, saleId: string, share: number, note: string) {
+    await tx.$queryRaw`SELECT id FROM "AffiliateReferral" WHERE "saleId" = ${saleId}::uuid FOR UPDATE`;
+    const ref = await tx.affiliateReferral.findUnique({ where: { saleId }, include: { sale: { select: { number: true } } } });
+    if (!ref || ref.status === 'REVERSED') return;
+    // Earlier returns already lowered these figures, so the share is taken from the original lines.
+    const lines = ref.lines as unknown as { commission: number }[];
+    const original = round2(lines.reduce((t, l) => t + l.commission, 0) - Number(ref.couponDiscount));
+    const back = Math.min(Number(ref.net), round2(Math.max(0, original) * share));
+    if (back <= 0) return;
+    await tx.affiliateReferral.update({
+      where: { id: ref.id },
+      data: { net: round2(Number(ref.net) - back), commission: Math.max(0, round2(Number(ref.commission) - back)) },
+    });
+    if (ref.status === 'APPROVED')
+      await tx.affiliateEntry.create({
+        data: {
+          affiliateId: ref.affiliateId,
+          kind: 'REVERSAL',
+          amount: -back,
+          referralId: ref.id,
+          note: `Return on order ${ref.sale.number} (${note})`,
+        },
+      });
+  }
+
   /** Moves one referral's commission into the wallet if nothing holds it back any more. */
   private async releaseOne(tx: Db, referralId: string) {
     // The condition is part of the update, so two runs at once can never pay the same order twice.

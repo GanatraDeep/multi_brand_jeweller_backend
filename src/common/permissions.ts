@@ -16,6 +16,9 @@ export const PERMISSIONS = {
   hrManage: 'hr.manage',
   /** Affiliates of a brand: approving, commission terms and paying withdrawals. */
   affiliatesManage: 'affiliates.manage',
+  /** The books of a brand: reports, expenses, bank matching and GST. */
+  accountingRead: 'accounting.read',
+  accountingWrite: 'accounting.write',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];

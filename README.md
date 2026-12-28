@@ -49,6 +49,7 @@ header, or the request host.
 | Catalogues | `/admin/catalogues`, `/store/catalogues/:token` | Photo PDF and web page of an order or a draft, built in the background |
 | Integrations | `/admin/integrations` | WhatsApp or any HTTP API per event, with a playground and a sent log. Super admin only |
 | Affiliates | `/admin/storefronts/:id/affiliates`, `/store/affiliate/*` | One program per brand. See [Affiliate program](#affiliate-program) |
+| Accounting | `/admin/accounting/*` | Separate books per brand, one combined view. See [Accounting](#accounting) |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
 
 ## Affiliate program
@@ -64,6 +65,26 @@ withdrawal. Staff need the `affiliates.manage` permission; only the owner change
 - **Wallet**: commission is pending until the order is delivered, the return window is over and (by default) it is
   fully paid. A cancelled order takes it back.
 - **Withdrawals**: the affiliate asks from their panel; the office pays outside the system and records the reference.
+
+## Accounting
+
+Every brand has its own books, and a central set holds the shared stock and central bills. Reports cover one set or all
+of them together. Staff need `accounting.read` or `accounting.write`; only the owner locks periods and closes years.
+
+- **Automatic entries**: orders, invoices, payments, purchases, stock, payroll and affiliate commission are posted by
+  `BooksSync` (`src/accounting/sync.service.ts`) before each report and every 10 minutes. The first run brings in
+  everything recorded so far. Entries are worked out from the records, so running it again changes nothing.
+- **Between brands**: when one brand sells central stock or pays another's bill, both books get the amount under
+  "Balance with other brands". It cancels out in the combined view.
+- **Stock** is valued at its moving average cost. The inventory page uses each product's default cost instead, so the two
+  can differ.
+- **By hand**: expenses (paid or unpaid), other income, transfers, journal entries, opening balances, credit and debit
+  notes, refunds.
+- **Bank**: upload the statement as `.xlsx` or `.csv`. Certain matches are made at once; the rest are matched or entered by
+  hand.
+- **GST**: figures for GSTR-1 and GSTR-3B per brand. Filing stays on the GST portal.
+- **Locks**: nothing changes on or before the lock date. If an old order or bill changes later, the difference is posted as
+  a correction on the first open day. Closing a financial year (April to March) locks it.
 
 ## Run everything locally with Docker (Windows, macOS, Linux)
 
