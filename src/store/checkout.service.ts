@@ -88,7 +88,13 @@ export class CheckoutService {
   }
 
   /** `affiliateRef` is the code of the affiliate whose link brought the shopper here. */
-  async place(sf: Store, input: CheckoutInput, signedIn: Customer | null, affiliateRef?: string) {
+  async place(
+    sf: Store,
+    input: CheckoutInput,
+    signedIn: Customer | null,
+    affiliateRef?: string,
+    source: 'WEBSITE' | 'DESKTOP_APP' = 'WEBSITE',
+  ) {
     const settings = publicCheckout(sf.settings);
     if (!settings.enabled) throw new BadRequestException('This website is not taking orders online yet');
     if (!settings.methods.includes(input.paymentMethod)) throw new BadRequestException('That payment method is not available');
@@ -170,7 +176,7 @@ export class CheckoutService {
       sf.companyId,
       null,
       {
-        source: 'WEBSITE',
+        source,
         storefrontId: sf.id,
         customerId: customer.id,
         items: quote.lines.map((l) => ({ sku: l.sku, quantity: l.quantity, unitPrice: l.unitPrice, discount: l.discount })),

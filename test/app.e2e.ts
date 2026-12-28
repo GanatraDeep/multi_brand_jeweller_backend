@@ -2248,6 +2248,21 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     const c = await place();
     expect((await http().get(`/store/orders/${c.body.order.token}`).set(store()).expect(200)).body.canCancel).toBe(false);
     await http().post(`/store/orders/${c.body.order.token}/cancel`).set(store()).send({ reason: 'No' }).expect(409);
+    // Orders from the brand's desktop app are counted as app orders.
+    const fromApp = await http()
+      .post('/store/checkout')
+      .set(store())
+      .set('X-Sale-Channel', 'desktop-app')
+      .send({
+        items: [{ sku, quantity: 1 }],
+        contact: { name: 'Nisha Rao', email: 'nisha@test.local', phone: '9825077777' },
+        address: { line1: '4 Ring Road', city: 'Surat', state: 'Gujarat', pincode: '395002' },
+        paymentMethod: 'COD',
+      })
+      .expect(201);
+    const appSale = await app.get(PrismaService).sale.findFirstOrThrow({ where: { accessToken: fromApp.body.order.token } });
+    expect(appSale.source).toBe('DESKTOP_APP');
+    expect((await app.get(PrismaService).sale.findFirstOrThrow({ where: { accessToken: c.body.order.token } })).source).toBe('WEBSITE');
     await http().put(settingsUrl).set(auth()).send(settings).expect(200);
   });
 });

@@ -29,6 +29,8 @@ interface StoreHeaders {
   authorization?: string;
   /** Set by the website when the shopper came through an affiliate's link. */
   'x-affiliate-ref'?: string;
+  /** "desktop-app" when the order comes from the brand's desktop app (PRD §11, §46). */
+  'x-sale-channel'?: string;
 }
 
 const quoteSchema = z.object({
@@ -118,7 +120,13 @@ export class CheckoutController {
   @Post('checkout')
   async place(@Headers() h: StoreHeaders, @Body(new ZodPipe(checkoutSchema)) body: CheckoutInput) {
     const sf = await this.storefront(h);
-    return this.checkout.place(sf, body, await this.customers.fromHeader(sf, h.authorization), h['x-affiliate-ref']?.slice(0, 20));
+    return this.checkout.place(
+      sf,
+      body,
+      await this.customers.fromHeader(sf, h.authorization),
+      h['x-affiliate-ref']?.slice(0, 20),
+      h['x-sale-channel'] === 'desktop-app' ? 'DESKTOP_APP' : 'WEBSITE',
+    );
   }
 
   @Get('orders/:token')
