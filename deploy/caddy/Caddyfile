@@ -24,6 +24,11 @@ admin.{$MAIN_DOMAIN} {
 	reverse_proxy 127.0.0.1:3002
 }
 
+# The bare domain has no website of its own; it opens the admin.
+{$MAIN_DOMAIN}, www.{$MAIN_DOMAIN} {
+	redir https://admin.{$MAIN_DOMAIN}
+}
+
 # ── Staging ──
 staging-api.{$MAIN_DOMAIN} {
 	import common

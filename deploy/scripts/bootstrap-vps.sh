@@ -39,9 +39,14 @@ chmod 600 /home/deploy/.ssh/authorized_keys
 
 install -d -o deploy -g deploy /opt/jeweller /opt/jeweller/production /opt/jeweller/staging /opt/jeweller/caddy
 
-# No password logins over SSH.
-sed -i 's/^#\?PasswordAuthentication .*/PasswordAuthentication no/' /etc/ssh/sshd_config
-systemctl reload ssh || systemctl reload sshd
+# No password logins over SSH, once root has a key of its own: switching them off earlier would lock the owner out.
+if [ -s /root/.ssh/authorized_keys ]; then
+  # sshd keeps the first value it reads, so this must sort before cloud-init's 50-cloud-init.conf.
+  echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/00-jeweller.conf
+  systemctl reload ssh || systemctl reload sshd
+else
+  echo "NOTE: root has no SSH key yet, so password login stays on. Add a key (ssh-copy-id root@<server>) and run this again."
+fi
 
 # Nightly backups at 02:30 server time.
 cat > /etc/cron.d/jeweller-backup <<'CRON'
