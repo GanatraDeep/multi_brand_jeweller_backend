@@ -3,6 +3,7 @@
 #
 #   bash setup-vps.sh --check                       # only looks, changes nothing
 #   bash setup-vps.sh <main-domain> <owner-email>   # e.g. bash setup-vps.sh example.com owner@example.com
+#   bash setup-vps.sh --github <server-ip>          # prints the four secrets GitHub needs to deploy here
 #
 # Prepares the server (bootstrap-vps.sh), generates the secrets, builds the images from the public
 # repositories, starts database + API + website + admin, seeds the first login and brands, and starts HTTPS.
@@ -27,6 +28,15 @@ fail() { echo "STOPPED: $*" >&2; exit 1; }
 as_deploy() { runuser -u deploy -- "$@"; }
 
 [ "$(id -u)" = 0 ] || fail "run this as root"
+
+if [ "${1:-}" = --github ]; then
+  IP=${2:?server IP address}
+  [ -f /root/jeweller-deploy ] || fail "/root/jeweller-deploy is missing; run the setup first"
+  printf '\nVPS_HOST\n%s\n\nVPS_USER\ndeploy\n\nVPS_KNOWN_HOSTS\n%s %s\n\nVPS_SSH_KEY (private: paste it only into GitHub, including the BEGIN and END lines)\n' \
+    "$IP" "$IP" "$(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
+  cat /root/jeweller-deploy
+  exit 0
+fi
 
 # ── Look before touching anything ──
 step "What is on this server"
@@ -133,5 +143,5 @@ cat <<TXT
 Admin:  https://admin.$DOMAIN   (opens once the domain's DNS points here)
 Login:  $(grep ^SEED_ADMIN_EMAIL= .env | cut -d= -f2-)
 First password, to change after logging in:  grep SEED_ADMIN_PASSWORD $DIR/.env
-Deploy key for GitHub Actions:               $KEY   (delete it here once it is saved in GitHub)
+Values for automatic deploys from GitHub:   bash setup-vps.sh --github <server-ip>
 TXT

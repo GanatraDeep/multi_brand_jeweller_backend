@@ -37,7 +37,8 @@ The frontend repo deploys the storefront and admin to the same server the same w
    ```
 
 This does steps 3, 4 and 6 below for production, building the images on the server. Run it again to deploy the newest
-`main` by hand. For deploys from GitHub, continue with step 5; the deploy key is at `/root/jeweller-deploy`.
+`main` by hand. For automatic deploys from GitHub, continue with
+step 5; `bash setup-vps.sh --github <VPS_IP>` prints the four secrets it asks for.
 
 ## One-time setup, step by step
 
