@@ -83,7 +83,8 @@ export class CheckoutService {
     return this.cart.quote(sf, items, { code, paymentMethod: method, customer: await this.history(customer?.id) });
   }
 
-  async place(sf: Store, input: CheckoutInput, signedIn: Customer | null) {
+  /** `affiliateRef` is the code of the affiliate whose link brought the shopper here. */
+  async place(sf: Store, input: CheckoutInput, signedIn: Customer | null, affiliateRef?: string) {
     const settings = publicCheckout(sf.settings);
     if (!settings.enabled) throw new BadRequestException('This website is not taking orders online yet');
     if (!settings.methods.includes(input.paymentMethod)) throw new BadRequestException('That payment method is not available');
@@ -188,6 +189,7 @@ export class CheckoutService {
         accessToken,
         advanceMethod,
         paymentProvider: razorpay ? 'razorpay' : undefined,
+        affiliateRef,
         afterCreate: async (tx, created) => {
           if (razorpay) await tx.sale.update({ where: { id: created.id }, data: { paymentRef: razorpay.orderId } });
           await redeemOffers(tx, applied, created);

@@ -64,11 +64,12 @@ export class DiscountsController {
     return { ...body, code: body.kind === 'COUPON' ? body.code : null };
   }
 
+  /** Affiliates' own coupons are listed with the affiliate. */
   @Get()
   async list(@Param('storefrontId', ParseUUIDPipe) id: string) {
     await this.ensureStorefront(id);
     const rows = await this.prisma.discount.findMany({
-      where: { storefrontId: id },
+      where: { storefrontId: id, affiliateId: null },
       orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }],
     });
     const names = await this.names();
