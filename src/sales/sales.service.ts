@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException } from '@nestjs/common';
 import { z } from 'zod';
+import { AffiliateLedger, usableCoupons } from '../affiliates/ledger.service';
 import { CompanyScopeValue, companyWhere } from '../common/decorators';
 import { discounted, round2 } from '../common/money';
 import { paginate } from '../common/pagination';
@@ -91,6 +92,8 @@ export interface WebOrderExtra {
   accessToken: string;
   advanceMethod?: string;
   paymentProvider?: string;
+  /** Code of the affiliate whose link brought the shopper. */
+  affiliateRef?: string;
   /** Runs inside the same transaction once the order exists, e.g. to record coupon use. */
   afterCreate?: (tx: Prisma.TransactionClient, sale: { id: string; customerId: string | null }) => Promise<void>;
 }
@@ -100,6 +103,7 @@ export class SalesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly inventory: InventoryService,
+    private readonly affiliates: AffiliateLedger,
   ) {}
 
   /**
@@ -182,6 +186,7 @@ export class SalesService {
       await this.inventory.moveMany(tx, 'out', lines, { type: 'SALE', saleId: sale.id, createdById: userId ?? undefined });
       await redeemOffers(tx, totals.applied, sale);
       await web?.afterCreate?.(tx, sale);
+      await this.affiliates.attribute(tx, sale.id, web?.affiliateRef);
       await recordEvent(tx, 'order.created', { saleId: sale.id });
       return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: saleInclude });
     }, LONG_TX);
@@ -262,7 +267,12 @@ export class SalesService {
     const rules = useOffers
       ? (
           await db.discount.findMany({
-            where: { storefrontId: input.storefrontId, isActive: true, ...(input.applyOffers ? {} : { kind: 'COUPON' as const }) },
+            where: {
+              storefrontId: input.storefrontId,
+              isActive: true,
+              ...usableCoupons,
+              ...(input.applyOffers ? {} : { kind: 'COUPON' as const }),
+            },
           })
         ).map(toRule)
       : [];
@@ -405,6 +415,7 @@ export class SalesService {
           note: reason ? (reason.startsWith('by ') ? `Cancelled ${reason}` : `Cancelled: ${reason}`) : null,
         },
       });
+      await this.affiliates.syncSale(tx, id);
       await recordEvent(tx, 'order.cancelled', { saleId: id, previousStatus: sale.status, reason });
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     }, LONG_TX);
@@ -430,6 +441,7 @@ export class SalesService {
           paymentMethod: sale.paymentMethod ?? p.method,
         },
       });
+      await this.affiliates.syncSale(tx, id);
       await recordEvent(tx, 'order.payment_received', {
         saleId: id,
         payment: { amount: p.amount, method: p.method, reference: p.reference },
@@ -448,6 +460,7 @@ export class SalesService {
       if (from < 0 || to <= from) throw new ConflictException(`Cannot move an order from ${sale.status} to ${status}`);
       await tx.sale.update({ where: { id }, data: { status } });
       await tx.saleEvent.create({ data: { saleId: id, status, userId, note } });
+      await this.affiliates.syncSale(tx, id);
       await recordEvent(tx, 'order.status_changed', { saleId: id, status, previousStatus: sale.status });
       return tx.sale.findUniqueOrThrow({ where: { id }, include: saleInclude });
     });
@@ -536,5 +549,8 @@ const saleInclude = {
   payments: true,
   events: { include: { user: { select: { name: true } } }, orderBy: { createdAt: 'asc' } },
   invoice: { select: { id: true, number: true } },
+  referral: {
+    select: { via: true, net: true, status: true, affiliate: { select: { id: true, name: true, code: true, storefrontId: true } } },
+  },
   redemptions: { select: { id: true, amount: true, discount: { select: { name: true, code: true, type: true } } } },
 } as const;

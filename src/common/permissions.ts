@@ -14,6 +14,8 @@ export const PERMISSIONS = {
   usersManage: 'users.manage',
   /** Employees, attendance and pay. */
   hrManage: 'hr.manage',
+  /** Affiliates of a brand: approving, commission terms and paying withdrawals. */
+  affiliatesManage: 'affiliates.manage',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];

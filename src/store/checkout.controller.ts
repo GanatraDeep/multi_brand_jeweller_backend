@@ -27,6 +27,8 @@ interface StoreHeaders {
   'x-storefront-host'?: string;
   host?: string;
   authorization?: string;
+  /** Set by the website when the shopper came through an affiliate's link. */
+  'x-affiliate-ref'?: string;
 }
 
 const quoteSchema = z.object({
@@ -116,7 +118,7 @@ export class CheckoutController {
   @Post('checkout')
   async place(@Headers() h: StoreHeaders, @Body(new ZodPipe(checkoutSchema)) body: CheckoutInput) {
     const sf = await this.storefront(h);
-    return this.checkout.place(sf, body, await this.customers.fromHeader(sf, h.authorization));
+    return this.checkout.place(sf, body, await this.customers.fromHeader(sf, h.authorization), h['x-affiliate-ref']?.slice(0, 20));
   }
 
   @Get('orders/:token')

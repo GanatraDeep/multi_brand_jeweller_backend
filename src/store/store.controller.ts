@@ -1,5 +1,6 @@
 import { Controller, Get, Headers, NotFoundException, Param, Query } from '@nestjs/common';
 import { z } from 'zod';
+import { readProgram } from '../affiliates/program';
 import { Public } from '../common/decorators';
 import { paginate } from '../common/pagination';
 import { ZodPipe } from '../common/zod.pipe';
@@ -101,6 +102,7 @@ export class StoreController {
     const sf = await this.storefront(h);
     const settings = (sf.settings ?? {}) as Record<string, unknown>;
     const design = await liveDesign(this.prisma, sf);
+    const program = await this.prisma.affiliateProgram.findUnique({ where: { storefrontId: sf.id } });
     return {
       id: sf.id,
       name: sf.name,
@@ -111,6 +113,8 @@ export class StoreController {
       theme: design,
       settings: (settings.public ?? {}) as Record<string, unknown>,
       checkout: publicCheckout(sf.settings),
+      /** Null when the brand has no affiliate program; `open` when anyone can apply. */
+      affiliates: program?.isEnabled ? { open: readProgram(program).selfRegister } : null,
     };
   }
 
@@ -174,6 +178,7 @@ export class StoreController {
         storefrontId: sf.id,
         isActive: true,
         showOnSite: true,
+        affiliateId: null,
         AND: [{ OR: [{ startsAt: null }, { startsAt: { lte: now } }] }, { OR: [{ endsAt: null }, { endsAt: { gt: now } }] }],
       },
       orderBy: [{ kind: 'asc' }, { createdAt: 'desc' }],

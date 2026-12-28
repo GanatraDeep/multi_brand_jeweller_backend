@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { usableCoupons } from '../affiliates/ledger.service';
 import { round2 } from '../common/money';
 import { PrismaService } from '../prisma/prisma.service';
 import { checkoutDetails, codAdvance, type PayMethod, shippingFor } from '../storefronts/checkout-settings';
@@ -92,7 +93,7 @@ export class CartService {
       });
     }
 
-    const rules = (await this.prisma.discount.findMany({ where: { storefrontId: sf.id, isActive: true } })).map(toRule);
+    const rules = (await this.prisma.discount.findMany({ where: { storefrontId: sf.id, isActive: true, ...usableCoupons } })).map(toRule);
     const cartLines: CartLine[] = lines.map((l) => ({
       productSku: l.productSku,
       categorySlug: l.category,

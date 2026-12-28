@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { AffiliatesModule } from './affiliates/affiliates.module';
 import { AuthModule } from './auth/auth.module';
 import { BackupModule } from './backup/backup.module';
 import { CatalogModule } from './catalog/catalog.module';
@@ -42,6 +43,7 @@ import { UsersModule } from './users/users.module';
     InventoryModule,
     PurchasesModule,
     SalesModule,
+    AffiliatesModule,
     ShippingModule,
     StoreModule,
     DashboardModule,

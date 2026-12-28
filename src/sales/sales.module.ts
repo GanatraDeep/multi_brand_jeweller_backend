@@ -1,6 +1,12 @@
 import { Module } from '@nestjs/common';
+import { AffiliatesModule } from '../affiliates/affiliates.module';
 import { SalesController } from './sales.controller';
 import { SalesService } from './sales.service';
 
-@Module({ controllers: [SalesController], providers: [SalesService], exports: [SalesService] })
+@Module({
+  imports: [AffiliatesModule],
+  controllers: [SalesController],
+  providers: [SalesService],
+  exports: [SalesService],
+})
 export class SalesModule {}

@@ -48,7 +48,22 @@ header, or the request host.
 | Storefront | `/store/config`, `/store/categories`, `/store/products`, `/store/products/:sku` | Public |
 | Catalogues | `/admin/catalogues`, `/store/catalogues/:token` | Photo PDF and web page of an order or a draft, built in the background |
 | Integrations | `/admin/integrations` | WhatsApp or any HTTP API per event, with a playground and a sent log. Super admin only |
+| Affiliates | `/admin/storefronts/:id/affiliates`, `/store/affiliate/*` | One program per brand. See [Affiliate program](#affiliate-program) |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
+
+## Affiliate program
+
+Each brand can run its own program, switched on in Affiliates > Program settings. The owner decides whether people
+can sign up on the website, whether they are approved by hand, the commission, the return window and the minimum
+withdrawal. Staff need the `affiliates.manage` permission; only the owner changes the rules and brand-wide rates.
+
+- **Tracking**: `?ref=CODE` on any page of the brand's website, remembered for the days the rules say. An order with
+  the affiliate's own coupon counts as theirs even without a click.
+- **Commission**: the first rate that exists wins: the affiliate's rate for the product, then the category, the
+  brand's rate for the product, then the category, the affiliate's default, the program default.
+- **Wallet**: commission is pending until the order is delivered, the return window is over and (by default) it is
+  fully paid. A cancelled order takes it back.
+- **Withdrawals**: the affiliate asks from their panel; the office pays outside the system and records the reference.
 
 ## Run everything locally with Docker (Windows, macOS, Linux)
 
