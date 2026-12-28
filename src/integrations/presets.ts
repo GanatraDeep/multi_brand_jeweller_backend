@@ -154,6 +154,49 @@ export const PRESETS: Preset[] = [
     },
   },
   {
+    key: 'whatsapp-reminder',
+    name: 'WhatsApp Cloud API: payment reminder',
+    description: 'Sends payment reminders from the dues report, or on the reminder schedule, with an approved template. Works any time.',
+    steps: [
+      'In Meta’s WhatsApp Manager, create a Utility template with three body variables, e.g. “Hi {{1}}, {{2}} is due to {{3}} on your bills. Please pay at your earliest. Thank you!”, and wait until it is approved.',
+      'Fill in the phone number ID, a permanent access token and the template’s name and language.',
+    ],
+    docsUrl: 'https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/utility-templates/',
+    config: {
+      name: 'WhatsApp payment reminders',
+      events: ['payment.reminder'],
+      method: 'POST',
+      url: 'https://graph.facebook.com/v26.0/{{vars.phone_number_id}}/messages',
+      auth: { type: 'BEARER', token: '{{vars.access_token}}' },
+      variables: [
+        { name: 'phone_number_id', value: '', secret: false },
+        { name: 'access_token', value: '', secret: true },
+        { name: 'template_name', value: 'payment_reminder', secret: false },
+        { name: 'language', value: 'en', secret: false },
+      ],
+      bodyType: 'JSON',
+      body: json({
+        messaging_product: 'whatsapp',
+        to: '{{customer.phone}}',
+        type: 'template',
+        template: {
+          name: '{{vars.template_name}}',
+          language: { code: '{{vars.language}}' },
+          components: [
+            {
+              type: 'body',
+              parameters: [
+                { type: 'text', text: '{{customer.name | oneline | default:"there"}}' },
+                { type: 'text', text: '₹{{reminder.due}}' },
+                { type: 'text', text: '{{brand.name | oneline}}' },
+              ],
+            },
+          ],
+        },
+      }),
+    },
+  },
+  {
     key: 'webhook',
     name: 'Webhook (JSON)',
     description: 'Posts order data to any address: a CRM, Zapier, Make, n8n or your own server.',

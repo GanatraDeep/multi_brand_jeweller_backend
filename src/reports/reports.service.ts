@@ -504,8 +504,23 @@ export class ReportsService {
       bands[band].due = cents(bands[band].due + due);
       bands[band].bills++;
     }
+    const ids = side === 'customers' ? [...parties.values()].flatMap((p) => (p.id ? [p.id] : [])) : [];
+    const reminded = ids.length
+      ? await this.prisma.paymentReminder.groupBy({
+          by: ['customerId'],
+          where: { customerId: { in: ids }, status: { in: ['SENT', 'QUEUED'] } },
+          _max: { createdAt: true },
+          _count: { _all: true },
+        })
+      : [];
+    const lastReminder = new Map(reminded.map((r) => [r.customerId, { at: r._max.createdAt, count: r._count._all }]));
     const items = [...parties.values()]
-      .map((p) => ({ ...p, oldestDays: Math.max(...p.bills.map((b) => b.days)) }))
+      .map((p) => ({
+        ...p,
+        oldestDays: Math.max(...p.bills.map((b) => b.days)),
+        lastRemindedAt: (p.id && lastReminder.get(p.id)?.at) || null,
+        reminders: (p.id && lastReminder.get(p.id)?.count) || 0,
+      }))
       .sort((a, b) => b.due - a.due);
     return {
       side,

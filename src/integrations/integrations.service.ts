@@ -177,7 +177,10 @@ export class IntegrationsService {
   private async latest(event: EventName) {
     const newest = { orderBy: { createdAt: 'desc' }, select: { id: true } } as const;
     let payload: EventPayload | null = null;
-    if (event.startsWith('catalogue.')) {
+    if (event === 'payment.reminder') {
+      // Reminders carry their own dues; the playground uses the sample.
+      return null;
+    } else if (event.startsWith('catalogue.')) {
       const c = await this.prisma.catalogue.findFirst({ ...newest, where: { status: 'READY', NOT: { files: { equals: [] } } } });
       payload = c && { catalogueId: c.id };
     } else if (event.startsWith('invoice.')) {

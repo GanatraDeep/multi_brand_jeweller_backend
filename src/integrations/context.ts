@@ -114,8 +114,11 @@ export async function buildContext(
     : null;
   if (p.purchaseId && !purchase) return null;
 
-  const companyId = sale?.companyId ?? catalogue?.companyId ?? purchase?.companyId ?? null;
-  const storefrontId = sale?.storefrontId ?? catalogue?.storefrontId ?? null;
+  const owing = p.customerId ? await db.customer.findUnique({ where: { id: p.customerId } }) : null;
+  if (p.customerId && !owing) return null;
+
+  const companyId = sale?.companyId ?? catalogue?.companyId ?? purchase?.companyId ?? owing?.companyId ?? null;
+  const storefrontId = sale?.storefrontId ?? catalogue?.storefrontId ?? owing?.storefrontId ?? null;
   const company = companyId ? await db.company.findUnique({ where: { id: companyId } }) : null;
   const storefront = companyId ? await catalogueStorefront(db, { companyId, storefrontId }) : null;
   const status = p.status ?? sale?.status ?? null;
@@ -172,6 +175,22 @@ export async function buildContext(
       gstin: sale?.customer?.gstin ?? '',
     };
   }
+  if (owing && p.reminder) {
+    context.customer = {
+      ...party({ name: owing.name, email: owing.email }, p.phone ?? owing.phone, countryCode),
+      address: owing.address ?? '',
+      gstin: owing.gstin ?? '',
+    };
+    const inr = (v: number) => `₹${v.toLocaleString('en-IN')}`;
+    context.reminder = {
+      due: p.reminder.due,
+      billCount: p.reminder.bills.length,
+      oldestDays: p.reminder.oldestDays,
+      message: p.message ?? '',
+      billList: p.reminder.bills.map((b) => `${b.number} · ${inr(b.due)} · ${b.days} days`).join('\n'),
+      bills: p.reminder.bills,
+    };
+  }
   if (p.payment) context.payment = { reference: '', ...p.payment };
   if (invoice)
     context.invoice = {
@@ -215,16 +234,18 @@ export async function buildContext(
 
   return {
     context,
-    summary: catalogue
-      ? `Catalogue ${catalogue.title}`
-      : invoice
-        ? `Invoice ${invoice.number}`
-        : sale
-          ? `Order ${sale.number}`
-          : purchase
-            ? `Purchase ${purchase.number}`
-            : '',
-    refId: p.catalogueId ?? p.invoiceId ?? p.saleId ?? p.purchaseId ?? null,
+    summary: owing
+      ? `Payment reminder to ${owing.name}`
+      : catalogue
+        ? `Catalogue ${catalogue.title}`
+        : invoice
+          ? `Invoice ${invoice.number}`
+          : sale
+            ? `Order ${sale.number}`
+            : purchase
+              ? `Purchase ${purchase.number}`
+              : '',
+    refId: p.catalogueId ?? p.invoiceId ?? p.saleId ?? p.purchaseId ?? p.customerId ?? null,
     storefrontId,
     source: sale?.source ?? null,
     status,
