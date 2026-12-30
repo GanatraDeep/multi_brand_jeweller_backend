@@ -57,7 +57,7 @@ interface Store {
   defaultMoq: number;
 }
 
-const inr = (n: number) => `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+export const inr = (n: number) => `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** Places website orders and takes their payment. */
 @Injectable()
@@ -87,6 +87,23 @@ export class CheckoutService {
     return this.cart.quote(sf, items, { code, paymentMethod: method, customer: await this.history(customer?.id) });
   }
 
+  /** Refuses a priced bag that can't be ordered: sold out, below a minimum, or with a code that does not apply. */
+  checkBag(sf: Store, quote: Awaited<ReturnType<CartService['quote']>>, code: string | null | undefined) {
+    const { minOrder } = publicCheckout(sf.settings);
+    if (quote.missing.length) throw new ConflictException(`No longer available: ${quote.missing.join(', ')}`);
+    if (code && quote.coupon?.status !== 'applied' && quote.coupon?.status !== 'not_better')
+      throw new BadRequestException(quote.coupon?.message ?? 'This code is not valid');
+    for (const l of quote.lines) {
+      if (l.quantity < l.moq) throw new BadRequestException(`${l.name} has a minimum order of ${l.moq} pieces`);
+      if (l.available !== null && l.quantity > l.available)
+        throw new ConflictException(
+          l.available > 0 ? `Only ${l.available} of ${l.name} left. Please lower the quantity.` : `${l.name} is sold out`,
+        );
+    }
+    const itemsNet = round2(quote.subtotal - quote.lines.reduce((s, l) => s + l.discount, 0));
+    if (minOrder && itemsNet < minOrder) throw new BadRequestException(`The minimum order is ${inr(minOrder)}`);
+  }
+
   /** `affiliateRef` is the code of the affiliate whose link brought the shopper here. */
   async place(
     sf: Store,
@@ -108,18 +125,7 @@ export class CheckoutService {
       }));
     const quote = await this.quote(sf, input.items, input.code, input.paymentMethod, existing);
 
-    if (quote.missing.length) throw new ConflictException(`No longer available: ${quote.missing.join(', ')}`);
-    if (input.code && quote.coupon?.status !== 'applied' && quote.coupon?.status !== 'not_better')
-      throw new BadRequestException(quote.coupon?.message ?? 'This code is not valid');
-    for (const l of quote.lines) {
-      if (l.quantity < l.moq) throw new BadRequestException(`${l.name} has a minimum order of ${l.moq} pieces`);
-      if (l.available !== null && l.quantity > l.available)
-        throw new ConflictException(
-          l.available > 0 ? `Only ${l.available} of ${l.name} left. Please lower the quantity.` : `${l.name} is sold out`,
-        );
-    }
-    const itemsNet = round2(quote.subtotal - quote.lines.reduce((s, l) => s + l.discount, 0));
-    if (settings.minOrder && itemsNet < settings.minOrder) throw new BadRequestException(`The minimum order is ${inr(settings.minOrder)}`);
+    this.checkBag(sf, quote, input.code);
     if (input.paymentMethod === 'COD' && settings.cod.maxOrder && quote.total > settings.cod.maxOrder)
       throw new BadRequestException(`Cash on delivery is available up to ${inr(settings.cod.maxOrder)}`);
 

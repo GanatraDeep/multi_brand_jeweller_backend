@@ -82,6 +82,8 @@ model Storefront {
   /// Commerce and channel settings: payment methods, shipping, SEO, email sender, WhatsApp number.
   settings          Json          @default("{}")
   isActive          Boolean       @default(true)
+  /// Private store: only customers the brand approved, or people with a live link, see products and prices.
+  isPrivate         Boolean       @default(false)
   /// Invoice layout for this brand's orders; null uses the default template.
   invoiceTemplateId String?       @db.Uuid
   createdAt         DateTime      @default(now())
@@ -101,6 +103,9 @@ model Storefront {
   affiliateProgram AffiliateProgram?
   affiliates       Affiliate[]
   affiliateRates   AffiliateRate[]
+  accesses         StoreAccess[]
+  accessLinks      StoreAccessLink[]
+  orderRequests    OrderRequest[]
 
   @@index([companyId])
 }
@@ -394,6 +399,8 @@ model Customer {
   redemptions DiscountRedemption[]
   carts       Cart[]
   reminders   PaymentReminder[]
+  access      StoreAccess?
+  requests    OrderRequest[]
 
   @@index([companyId])
   @@index([phone])
@@ -560,6 +567,7 @@ model Sale {
   redemptions DiscountRedemption[]
   referral    AffiliateReferral?
   cart        Cart?
+  request     OrderRequest?
   creditNotes AccountingNote[]
   refunds     Voucher[]
 
@@ -1593,6 +1601,119 @@ model CartItem {
 
   @@unique([cartId, variantId])
   @@index([variantId])
+}
+
+// ───────────────────────── Private stores ─────────────────────────
+
+enum StoreAccessStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  /// Was approved; the brand took it back.
+  REVOKED
+}
+
+/// A customer's access to a private brand's products: asked for on the website, or a temporary account made by the brand.
+model StoreAccess {
+  id           String            @id @default(uuid()) @db.Uuid
+  storefrontId String            @db.Uuid
+  customerId   String            @unique @db.Uuid
+  status       StoreAccessStatus @default(PENDING)
+  businessName String?
+  city         String?
+  /// What the customer wrote when asking.
+  message      String?
+  /// Access ends then; null while approved means until it is taken back.
+  expiresAt    DateTime?
+  requestedAt  DateTime          @default(now())
+  decidedAt    DateTime?
+  decidedBy    String?
+  /// Told to the customer when they are turned down.
+  note         String?
+  /// Temporary accounts sign in with this and a password instead of an email code.
+  loginId      String?
+  passwordHash String?
+  /// Raised with every new password, which ends the sign-ins made with the old one.
+  tokenVersion Int               @default(0)
+  failedLogins Int               @default(0)
+  lockedUntil  DateTime?
+  lastSeenAt   DateTime?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  storefront Storefront @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  customer   Customer   @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([storefrontId, loginId])
+  @@index([storefrontId, status])
+}
+
+/// A secret link that opens a private store without an account until it ends.
+model StoreAccessLink {
+  id           String    @id @default(uuid()) @db.Uuid
+  storefrontId String    @db.Uuid
+  token        String    @unique
+  /// Who it was made for.
+  label        String
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  createdBy    String
+  lastUsedAt   DateTime?
+  createdAt    DateTime  @default(now())
+
+  storefront Storefront     @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  requests   OrderRequest[]
+
+  @@index([storefrontId, createdAt])
+}
+
+enum OrderRequestStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+}
+
+/// A bag sent to a private brand for approval. It touches no stock or accounts until it is accepted and becomes a sale.
+model OrderRequest {
+  id            String             @id @default(uuid()) @db.Uuid
+  storefrontId  String             @db.Uuid
+  number        String
+  status        OrderRequestStatus @default(PENDING)
+  /// Secret for the customer's page of this request.
+  token         String             @unique
+  /// Null when it came through a link from someone without an account.
+  customerId    String?            @db.Uuid
+  linkId        String?            @db.Uuid
+  /// { name, phone, email, businessName }
+  contact       Json
+  address       Json
+  /// Lines at the prices the customer saw: [{ sku, productSku, name, variant, imageUrl, quantity, unitPrice, discount }]
+  items         Json
+  /// Offers used: [{ id, name, code, amount }]
+  offers        Json               @default("[]")
+  subtotal      Decimal            @db.Decimal(12, 2)
+  discountTotal Decimal            @default(0) @db.Decimal(12, 2)
+  shippingTotal Decimal            @default(0) @db.Decimal(12, 2)
+  total         Decimal            @db.Decimal(12, 2)
+  /// The customer's note.
+  note          String?
+  /// The brand's answer, shown to the customer.
+  reply         String?
+  decidedAt     DateTime?
+  decidedBy     String?
+  saleId        String?            @unique @db.Uuid
+  cartId        String?            @db.Uuid
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  storefront Storefront       @relation(fields: [storefrontId], references: [id], onDelete: Cascade)
+  customer   Customer?        @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  link       StoreAccessLink? @relation(fields: [linkId], references: [id], onDelete: SetNull)
+  sale       Sale?            @relation(fields: [saleId], references: [id], onDelete: SetNull)
+
+  @@unique([storefrontId, number])
+  @@index([storefrontId, status, createdAt])
+  @@index([customerId])
 }
 
 // ───────────────────────── Payment reminders ─────────────────────────

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -19,14 +20,18 @@ import { Public } from '../common/decorators';
 import { ZodPipe } from '../common/zod.pipe';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorefrontsService } from '../storefronts/storefronts.service';
+import { StoreAccessService } from './access.service';
 import { type CheckoutInput, CheckoutService, checkoutSchema } from './checkout.service';
 import { CustomerAuthService, present } from './customer-auth.service';
+import { type OrderRequestInput, OrderRequestsService, orderRequestSchema } from './order-requests.service';
 
 interface StoreHeaders {
   'x-storefront'?: string;
   'x-storefront-host'?: string;
   host?: string;
   authorization?: string;
+  /** Token of the link that opened a private store for this visitor. */
+  'x-store-access'?: string;
   /** Set by the website when the shopper came through an affiliate's link. */
   'x-affiliate-ref'?: string;
   /** "desktop-app" when the order comes from the brand's desktop app (PRD §11, §46). */
@@ -74,6 +79,8 @@ export class CheckoutController {
     private readonly customers: CustomerAuthService,
     private readonly prisma: PrismaService,
     private readonly carts: CartsService,
+    private readonly access: StoreAccessService,
+    private readonly requests: OrderRequestsService,
   ) {}
 
   private async storefront(h: StoreHeaders) {
@@ -90,7 +97,7 @@ export class CheckoutController {
   async quote(@Headers() h: StoreHeaders, @Body(new ZodPipe(quoteSchema)) body: z.infer<typeof quoteSchema>) {
     const sf = await this.storefront(h);
     const customer =
-      (await this.customers.fromHeader(sf, h.authorization)) ??
+      (await this.access.require(sf, h)).customer ??
       (body.email
         ? await this.prisma.customer.findFirst({
             where: { storefrontId: sf.id, email: { equals: body.email, mode: 'insensitive' } },
@@ -104,7 +111,7 @@ export class CheckoutController {
   @Get('cart')
   async cart(@Headers() h: StoreHeaders, @Query('token') token?: string) {
     const sf = await this.storefront(h);
-    const customer = await this.customers.fromHeader(sf, h.authorization);
+    const { customer } = await this.access.require(sf, h);
     return this.carts.load(sf, token?.slice(0, 60), customer?.id);
   }
 
@@ -113,20 +120,36 @@ export class CheckoutController {
   @HttpCode(200)
   async saveCart(@Headers() h: StoreHeaders, @Body(new ZodPipe(cartSyncSchema)) body: z.infer<typeof cartSyncSchema>) {
     const sf = await this.storefront(h);
-    const customer = await this.customers.fromHeader(sf, h.authorization);
+    const { customer } = await this.access.require(sf, h);
     return this.carts.sync(sf, body.token, customer?.id, body.items, body.code);
   }
 
   @Post('checkout')
   async place(@Headers() h: StoreHeaders, @Body(new ZodPipe(checkoutSchema)) body: CheckoutInput) {
     const sf = await this.storefront(h);
+    const { customer } = await this.access.require(sf, h);
+    if (sf.isPrivate) throw new BadRequestException('Send your bag as an order request. This brand confirms every order first.');
     return this.checkout.place(
       sf,
       body,
-      await this.customers.fromHeader(sf, h.authorization),
+      customer,
       h['x-affiliate-ref']?.slice(0, 20),
       h['x-sale-channel'] === 'desktop-app' ? 'DESKTOP_APP' : 'WEBSITE',
     );
+  }
+
+  /** Private brands: the bag goes to the brand, which accepts it before it becomes an order. */
+  @Post('order-requests')
+  async requestOrder(@Headers() h: StoreHeaders, @Body(new ZodPipe(orderRequestSchema)) body: OrderRequestInput) {
+    const sf = await this.storefront(h);
+    if (!sf.isPrivate) throw new BadRequestException('Orders on this website are placed at checkout');
+    const { customer, link } = await this.access.require(sf, h);
+    return this.requests.create(sf, body, customer, link?.id ?? null);
+  }
+
+  @Get('order-requests/:token')
+  async orderRequest(@Headers() h: StoreHeaders, @Param('token') token: string) {
+    return this.requests.view(await this.storefront(h), token);
   }
 
   @Get('orders/:token')
@@ -177,7 +200,7 @@ export class CheckoutController {
   async account(@Headers() h: StoreHeaders) {
     const sf = await this.storefront(h);
     const c = await this.customers.require(sf, h.authorization);
-    return { customer: present(c), orders: await this.checkout.orders(sf, c.id) };
+    return { customer: present(c), orders: await this.checkout.orders(sf, c.id), requests: await this.requests.ofCustomer(sf, c.id) };
   }
 
   @Patch('account')

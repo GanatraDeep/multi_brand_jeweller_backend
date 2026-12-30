@@ -44,6 +44,21 @@ export const EVENTS = {
     description: 'Someone sent a payment reminder to a customer who owes money, or the reminder schedule did.',
     about: ['customer', 'reminder'],
   },
+  'access.requested': {
+    label: 'Private store: access asked for',
+    description: 'A customer asked to see the products of a private brand. Send it to your own number.',
+    about: ['access', 'customer'],
+  },
+  'access.approved': {
+    label: 'Private store: access given',
+    description: 'You approved a customer who asked to see the products.',
+    about: ['access', 'customer'],
+  },
+  'order_request.created': {
+    label: 'Private store: order request',
+    description: 'A customer of a private brand sent their bag for approval. Send it to your own number.',
+    about: ['request', 'customer'],
+  },
 } as const;
 
 export type EventName = keyof typeof EVENTS;
@@ -65,6 +80,9 @@ export interface EventPayload {
   message?: string;
   /** payment.reminder: who owes, how much and for which bills. */
   customerId?: string;
+  /** access.*: whose access it is about. */
+  accessId?: string;
+  orderRequestId?: string;
   reminder?: { due: number; oldestDays: number; bills: { number: string; date: string; days: number; due: number }[] };
 }
 
@@ -127,6 +145,8 @@ export function sampleContext(event: EventName) {
         { number: 'SO-00042', date: '2026-12-11', days: 12, due: 10000 },
       ],
     },
+    access: { businessName: 'Shah Jewellers', city: 'Surat', message: 'We run two shops in Surat.', until: '' },
+    request: { number: 'REQ-00012', total: 28500, designCount: 14, pieceCount: 180, note: 'Need it before Sunday' },
     invoice: { number: 'INV/26-27/00042', title: 'Tax invoice', date: '2026-12-23T10:30:00.000Z', total: 2010 },
     purchase: { number: 'PUR-00007', date: '2026-12-23T10:30:00.000Z', total: 48000, paid: 20000, due: 28000, itemCount: 40 },
     supplier: { name: 'Rajkot Casting Works', phone: '', phoneLocal: '', countryCode: '91', email: '' },
