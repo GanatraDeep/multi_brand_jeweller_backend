@@ -9,14 +9,37 @@ export interface SheetRow {
   cells: Record<string, CellValue>;
 }
 
+/** Most rows in a category or purchase sheet. Product sheets have no row limit: they run in batches of this size. */
 export const MAX_IMPORT_ROWS = 2000;
 export const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+export const MAX_PRODUCT_IMPORT_BYTES = 50 * 1024 * 1024;
+
+/** Splits a long list into parts of at most `size`. */
+export function batches<T>(all: T[], size = MAX_IMPORT_ROWS): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < all.length; i += size) out.push(all.slice(i, i + size));
+  return out;
+}
+
+/** Maps a long list a batch at a time, letting other requests run in between. */
+export async function mapInBatches<T, R>(all: T[], fn: (item: T) => R): Promise<R[]> {
+  const out: R[] = [];
+  for (const batch of batches(all)) {
+    for (const item of batch) out.push(fn(item));
+    await new Promise((r) => setImmediate(r));
+  }
+  return out;
+}
 
 /** Header key used for matching: lower case, letters and digits only ("Cost price *" → "costprice"). */
 export const headerKey = (h: string) => h.toLowerCase().replace(/[^a-z0-9%]/g, '');
 
 /** Reads the first sheet of an .xlsx file, or a .csv file, into rows keyed by normalised header. Blank rows are skipped. */
-export async function readTable(buffer: Buffer, filename = ''): Promise<{ headers: string[]; rows: SheetRow[] }> {
+export async function readTable(
+  buffer: Buffer,
+  filename = '',
+  maxRows = MAX_IMPORT_ROWS,
+): Promise<{ headers: string[]; rows: SheetRow[] }> {
   let data: CellValue[][];
   const isZip = buffer.subarray(0, 2).toString('latin1') === 'PK';
   if (isZip) {
@@ -43,8 +66,7 @@ export async function readTable(buffer: Buffer, filename = ''): Promise<{ header
     });
     rows.push({ row: i + 2, cells });
   });
-  if (rows.length > MAX_IMPORT_ROWS)
-    throw new BadRequestException(`At most ${MAX_IMPORT_ROWS} rows per file. Split the sheet and import it in parts.`);
+  if (rows.length > maxRows) throw new BadRequestException(`At most ${maxRows} rows per file. Split the sheet and import it in parts.`);
   return { headers, rows };
 }
 

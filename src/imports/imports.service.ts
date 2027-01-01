@@ -11,7 +11,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import type { ProductInput, ProductSheetEdit } from '../products/products.schemas';
 import { ProductsService } from '../products/products.service';
 import { GSTIN_RE } from '../purchases/purchases.service';
-import { headerKey, list, num, readTable, type SheetRow, text, yesNo } from './sheet';
+import { batches, headerKey, list, mapInBatches, num, readTable, type SheetRow, text, yesNo } from './sheet';
 
 const STATUSES = ['ACTIVE', 'DRAFT', 'ARCHIVED'] as const;
 const URL_RE = /^https?:\/\/\S+$/i;
@@ -250,7 +250,7 @@ export class ImportsService {
   /** Validates every row without writing anything. */
   async previewProducts(buffer: Buffer, filename?: string) {
     const [{ headers, rows }, categories, storefronts, existing, { pricing }] = await Promise.all([
-      readTable(buffer, filename),
+      readTable(buffer, filename, Number.POSITIVE_INFINITY),
       this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } }),
       this.storefronts(),
       this.prisma.product.findMany({ select: { name: true, categoryId: true } }),
@@ -274,7 +274,7 @@ export class ImportsService {
     const inDb = new Set(existing.map((p) => `${p.categoryId}:${p.name.toLowerCase()}`));
     const seen = new Set(inDb);
 
-    const out: ProductPreviewRow[] = rows.map(({ row, cells }) => {
+    const out: ProductPreviewRow[] = await mapInBatches(rows, ({ row, cells }) => {
       const errors: string[] = [];
       const warnings: string[] = [];
       const name = text(cells.name);
@@ -476,7 +476,25 @@ export class ImportsService {
     };
   }
 
-  /** Creates every valid row in sheet order; images download a few at a time ahead of the rows that need them. */
+  /** Sends one batch to an approver. A large sheet makes one request per batch, so approving each stays quick. */
+  private async hold(
+    user: AuthUser,
+    action: 'product.create' | 'product.update' | 'product.prices',
+    what: string,
+    payload: object,
+    filename: string | undefined,
+    batch: { row: number }[],
+    total: number,
+  ) {
+    const part = batch.length < total ? ` (rows ${batch[0].row} to ${batch.at(-1)!.row})` : '';
+    try {
+      await this.approvals.gate(user, action, { summary: `${what} from ${filename ?? 'a sheet'}${part}`, payload }, async () => undefined);
+    } catch (e) {
+      if (!(e instanceof ApprovalRequiredException)) throw e;
+    }
+  }
+
+  /** Creates every valid row in sheet order, a batch at a time; images download a few at a time ahead of the rows that need them. */
   private async runProductImport(
     job: ImportJob,
     preview: Awaited<ReturnType<ImportsService['previewProducts']>>,
@@ -492,64 +510,59 @@ export class ImportsService {
     let skipped = 0;
     let existing = 0;
     const held = await this.approvals.needsApproval(opts.user, 'product.create');
-    const toHold: ProductInput[] = [];
     const rows = preview.inputs.map((r) => ({ ...r, skip: !r.input || (opts.skipExisting && r.exists) }));
 
     const download = this.downloader(job, opts.baseUrl);
-    const images = rows.map((r) =>
-      !r.skip && opts.downloadImages && r.input?.images.length ? r.input.images.map((img) => ({ img, url: download(img.url) })) : undefined,
-    );
-
-    for (const [i, r] of rows.entries()) {
-      try {
-        if (r.skip || !r.input) {
-          if (r.input) existing++;
-          else skipped++;
-          continue;
-        }
-        const warnings: string[] = [];
-        const input = r.input;
-        const pending = images[i];
-        if (pending) {
-          input.images = await Promise.all(
-            pending.map(async ({ img, url }) => {
-              try {
-                return { ...img, url: await url };
-              } catch (e) {
-                warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
-                return img;
-              }
-            }),
-          );
-        }
-        if (held) {
-          toHold.push(input);
-          continue;
-        }
-        try {
-          const p = await this.products.create(input);
-          created.push({ row: r.row, id: p.id, sku: p.sku, name: p.name, warnings });
-          job.createdCount++;
-        } catch (e) {
-          failed.push({ row: r.row, name: input.name, error: (e as Error).message });
-          job.failedCount++;
-        }
-      } finally {
-        job.processed++;
-      }
-    }
     let sentForApproval = 0;
-    if (held && toHold.length) {
-      try {
-        await this.approvals.gate(
-          opts.user,
-          'product.create',
-          { summary: `Import ${toHold.length} products from ${filename ?? 'a sheet'}`, payload: { bulk: toHold } },
-          async () => undefined,
-        );
-      } catch (e) {
-        if (!(e instanceof ApprovalRequiredException)) throw e;
-        sentForApproval = toHold.length;
+    for (const batch of batches(rows)) {
+      const toHold: ProductInput[] = [];
+      const images = batch.map((r) =>
+        !r.skip && opts.downloadImages && r.input?.images.length
+          ? r.input.images.map((img) => ({ img, url: download(img.url) }))
+          : undefined,
+      );
+
+      for (const [i, r] of batch.entries()) {
+        try {
+          if (r.skip || !r.input) {
+            if (r.input) existing++;
+            else skipped++;
+            continue;
+          }
+          const warnings: string[] = [];
+          const input = r.input;
+          const pending = images[i];
+          if (pending) {
+            input.images = await Promise.all(
+              pending.map(async ({ img, url }) => {
+                try {
+                  return { ...img, url: await url };
+                } catch (e) {
+                  warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
+                  return img;
+                }
+              }),
+            );
+          }
+          if (held) {
+            toHold.push(input);
+            continue;
+          }
+          try {
+            const p = await this.products.create(input);
+            created.push({ row: r.row, id: p.id, sku: p.sku, name: p.name, warnings });
+            job.createdCount++;
+          } catch (e) {
+            failed.push({ row: r.row, name: input.name, error: (e as Error).message });
+            job.failedCount++;
+          }
+        } finally {
+          job.processed++;
+        }
+      }
+      if (toHold.length) {
+        await this.hold(opts.user, 'product.create', `Import ${toHold.length} products`, { bulk: toHold }, filename, batch, rows.length);
+        sentForApproval += toHold.length;
       }
     }
     return { created, failed, skipped, existing, sentForApproval, columnsMissing: [] };
@@ -624,19 +637,22 @@ export class ImportsService {
 
   /** Compares each row with the product it names and lists what would change; nothing is saved. */
   async previewProductUpdates(buffer: Buffer, filename?: string) {
-    const { headers, rows } = await readTable(buffer, filename);
+    const { headers, rows } = await readTable(buffer, filename, Number.POSITIVE_INFINITY);
     const keys = new Set(headers.map(headerKey));
     const columnsMissing = keys.has('sku') ? [] : ['SKU'];
     const skus = [...new Set(rows.map((r) => text(r.cells.sku)?.toUpperCase()).filter((s): s is string => !!s))];
-    const [products, categories, storefronts] = await Promise.all([
+    const findProducts = (some: string[]) =>
       this.prisma.product.findMany({
-        where: { sku: { in: skus, mode: 'insensitive' } },
+        where: { sku: { in: some, mode: 'insensitive' } },
         include: {
           category: { select: { id: true, name: true } },
           images: { orderBy: { sortOrder: 'asc' }, select: { url: true, alt: true } },
           storefronts: true,
         },
-      }),
+      });
+    const products: Awaited<ReturnType<typeof findProducts>> = [];
+    for (const batch of batches(skus)) for (const p of await findProducts(batch)) products.push(p);
+    const [categories, storefronts] = await Promise.all([
       this.prisma.category.findMany({ select: { id: true, name: true, skuPrefix: true } }),
       this.storefronts(),
     ]);
@@ -653,7 +669,7 @@ export class ImportsService {
     });
     const seen = new Set<string>();
 
-    const out: ProductUpdateRow[] = rows.map(({ row, cells }) => {
+    const out: ProductUpdateRow[] = await mapInBatches(rows, ({ row, cells }) => {
       const errors: string[] = [];
       const warnings: string[] = [];
       const changes: string[] = [];
@@ -828,70 +844,68 @@ export class ImportsService {
       job.processed = job.total;
       return empty;
     }
-    const held =
-      (await this.approvals.needsApproval(opts.user, 'product.update')) ||
-      (await this.approvals.needsApproval(opts.user, 'product.prices'));
+    // Goes to whoever approves the rule this person falls under; a sheet can change details and prices.
+    const held = (await this.approvals.needsApproval(opts.user, 'product.update'))
+      ? 'product.update'
+      : (await this.approvals.needsApproval(opts.user, 'product.prices'))
+        ? 'product.prices'
+        : null;
     const result: ProductUpdateResult = { ...empty, updated: [], failed: [] };
-    const toHold: ProductSheetEdit[] = [];
     const download = this.downloader(job, opts.baseUrl);
     const ours = `${opts.baseUrl.replace(/\/$/, '')}/media/`;
-    const pending = preview.rows.map((r) =>
-      opts.downloadImages && r.edit?.images && r.changes.length
-        ? r.edit.images.map((img) => ({ img, url: img.url.startsWith(ours) ? Promise.resolve(img.url) : download(img.url) }))
-        : undefined,
-    );
-    for (const [i, r] of preview.rows.entries()) {
-      try {
-        const edit = r.edit;
-        if (!edit || !r.changes.length) continue;
-        const warnings: string[] = [];
-        const imgs = pending[i];
-        if (imgs && edit.images) {
-          const current = new Set(
-            (await this.prisma.productImage.findMany({ where: { productId: edit.productId }, select: { url: true } })).map((x) => x.url),
-          );
-          edit.images = await Promise.all(
-            imgs.map(async ({ img, url }) => {
-              // A link already on the product keeps its record instead of being downloaded again.
-              if (current.has(img.url)) return img;
-              try {
-                return { ...img, url: await url };
-              } catch (e) {
-                warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
-                return img;
-              }
-            }),
-          );
-        }
-        if (held) {
-          toHold.push(edit);
-          continue;
-        }
+    let sent = 0;
+    for (const batch of batches(preview.rows)) {
+      const toHold: ProductSheetEdit[] = [];
+      const pending = batch.map((r) =>
+        opts.downloadImages && r.edit?.images && r.changes.length
+          ? r.edit.images.map((img) => ({ img, url: img.url.startsWith(ours) ? Promise.resolve(img.url) : download(img.url) }))
+          : undefined,
+      );
+      for (const [i, r] of batch.entries()) {
         try {
-          await this.products.applySheetEdit(edit);
-          result.updated.push({ row: r.row, id: edit.productId, sku: r.sku!, name: r.name!, changes: r.changes.length, warnings });
-          job.createdCount++;
-        } catch (e) {
-          result.failed.push({ row: r.row, sku: r.sku, error: (e as Error).message });
-          job.failedCount++;
+          const edit = r.edit;
+          if (!edit || !r.changes.length) continue;
+          const warnings: string[] = [];
+          const imgs = pending[i];
+          if (imgs && edit.images) {
+            const current = new Set(
+              (await this.prisma.productImage.findMany({ where: { productId: edit.productId }, select: { url: true } })).map((x) => x.url),
+            );
+            edit.images = await Promise.all(
+              imgs.map(async ({ img, url }) => {
+                // A link already on the product keeps its record instead of being downloaded again.
+                if (current.has(img.url)) return img;
+                try {
+                  return { ...img, url: await url };
+                } catch (e) {
+                  warnings.push(`Kept the original link for ${img.url}: ${(e as Error).message}`);
+                  return img;
+                }
+              }),
+            );
+          }
+          if (held) {
+            toHold.push(edit);
+            continue;
+          }
+          try {
+            await this.products.applySheetEdit(edit);
+            result.updated.push({ row: r.row, id: edit.productId, sku: r.sku!, name: r.name!, changes: r.changes.length, warnings });
+            job.createdCount++;
+          } catch (e) {
+            result.failed.push({ row: r.row, sku: r.sku, error: (e as Error).message });
+            job.failedCount++;
+          }
+        } finally {
+          job.processed++;
         }
-      } finally {
-        job.processed++;
+      }
+      if (toHold.length) {
+        await this.hold(opts.user, held!, `Update ${toHold.length} products`, { sheetEdits: toHold }, filename, batch, preview.rows.length);
+        sent += toHold.length;
       }
     }
-    if (held && toHold.length) {
-      try {
-        await this.approvals.gate(
-          opts.user,
-          'product.update',
-          { summary: `Update ${toHold.length} products from ${filename ?? 'a sheet'}`, payload: { sheetEdits: toHold } },
-          async () => undefined,
-        );
-      } catch (e) {
-        if (!(e instanceof ApprovalRequiredException)) throw e;
-        result.sentForApproval = toHold.length;
-      }
-    }
+    if (sent) result.sentForApproval = sent;
     return result;
   }
 
