@@ -65,6 +65,14 @@ export interface ProductUpdateResult {
   columnsMissing: string[];
 }
 
+export interface PriceRulesOptions {
+  categoryId?: string;
+  /** Also list products on brands that have a rule but don't sell them yet. */
+  addToBrands: boolean;
+  /** Replace purchase prices too; empty ones are always filled in. */
+  changeCost: boolean;
+}
+
 export interface ImportJob {
   id: string;
   kind: 'create' | 'update';
@@ -815,6 +823,78 @@ export class ImportsService {
       invalid: out.length - valid.length,
       rows: out,
     };
+  }
+
+  /**
+   * What the saved price rules would change on existing products, from each one's base brand price.
+   * Products that stay the same are only counted. Archived products are left alone.
+   */
+  async previewPriceRules(opts: PriceRulesOptions) {
+    const [{ pricing }, storefronts, products] = await Promise.all([
+      readCatalogueSettings(this.prisma),
+      this.storefronts(),
+      this.prisma.product.findMany({
+        where: { categoryId: opts.categoryId, status: { not: 'ARCHIVED' } },
+        orderBy: { sku: 'asc' },
+        select: {
+          id: true,
+          sku: true,
+          name: true,
+          categoryId: true,
+          costPrice: true,
+          storefronts: { select: { storefrontId: true, price: true } },
+        },
+      }),
+    ]);
+    const base = storefronts.find((s) => s.id === pricing.baseStorefrontId);
+    const rows: ProductUpdateRow[] = [];
+    let invalid = 0;
+    for (const [i, p] of products.entries()) {
+      const line = { row: i + 1, sku: p.sku, productId: p.id, name: p.name, warnings: [] };
+      const current = new Map(p.storefronts.map((l) => [l.storefrontId, Number(l.price)]));
+      const basePrice = base && current.get(base.id);
+      // A zero base price was never filled in; rules would turn it into a real but wrong price.
+      if (!basePrice) {
+        invalid++;
+        rows.push({ ...line, changes: [], errors: [`No ${base?.name ?? 'base brand'} price to calculate from`] });
+        continue;
+      }
+      const { cost, brands } = calculatePrices(pricing, p.categoryId, basePrice);
+      const changes: string[] = [];
+      const edit: ProductSheetEdit = { productId: p.id };
+      const oldCost = Number(p.costPrice);
+      if (cost !== undefined && cost !== oldCost && (opts.changeCost || oldCost === 0)) {
+        edit.data = { costPrice: cost };
+        changes.push(`Purchase price ${inr(oldCost)} → ${inr(cost)}`);
+      }
+      const listings: NonNullable<ProductSheetEdit['listings']> = [];
+      for (const s of storefronts) {
+        const price = brands[s.id];
+        const old = current.get(s.id);
+        if (price === undefined || price === old || (old === undefined && !opts.addToBrands)) continue;
+        listings.push({ storefrontId: s.id, set: { price } });
+        changes.push(old === undefined ? `${s.name}: listed at ${inr(price)}` : `${s.name}: ${inr(old)} → ${inr(price)}`);
+      }
+      if (listings.length) edit.listings = listings;
+      if (changes.length) rows.push({ ...line, changes, errors: [], edit });
+    }
+    return {
+      columnsMissing: [] as string[],
+      storefrontColumns: [] as string[],
+      total: products.length,
+      changed: rows.length - invalid,
+      unchanged: products.length - rows.length,
+      invalid,
+      rows,
+    };
+  }
+
+  /** Applies the saved price rules to existing products in the background; follow it with job(). */
+  async startPriceRules(opts: PriceRulesOptions, user: AuthUser) {
+    const preview = await this.previewPriceRules(opts);
+    return this.launch('update', preview.rows.length, 'your price rules', user, (job) =>
+      this.runProductUpdate(job, preview, 'your price rules', { downloadImages: false, baseUrl: '', user }),
+    );
   }
 
   /** Applies the bulk-update sheet in the background; follow it with job(). */

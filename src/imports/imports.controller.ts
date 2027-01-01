@@ -1,8 +1,10 @@
 import {
   BadRequestException,
+  Body,
   Controller,
   Get,
   Header,
+  HttpCode,
   Param,
   Post,
   Query,
@@ -15,7 +17,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { AllowCentral, type AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
+import { AllowCentral, type AuthUser, CurrentUser, RequirePermission, SuperAdminOnly } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
 import { assertDirectAddAllowed } from '../catalog/catalogue-settings';
@@ -32,6 +34,11 @@ const importQuery = z.object({ downloadImages: z.enum(['true', 'false']).default
 const exportQuery = z.object({
   categoryId: z.uuid().optional(),
   status: z.enum(['ACTIVE', 'DRAFT', 'ARCHIVED']).optional(),
+});
+const priceRulesSchema = z.object({
+  categoryId: z.uuid().optional(),
+  addToBrands: z.boolean().default(false),
+  changeCost: z.boolean().default(false),
 });
 const productImportQuery = importQuery.extend({ skipExisting: z.enum(['true', 'false']).default('true') });
 
@@ -120,6 +127,22 @@ export class ImportsController {
       baseUrl: baseUrl(req),
       user,
     });
+  }
+
+  /** What the saved price rules would change on existing products. */
+  @SuperAdminOnly()
+  @HttpCode(200)
+  @Post('products/price-rules/preview')
+  async previewPriceRules(@Body(new ZodPipe(priceRulesSchema)) body: z.infer<typeof priceRulesSchema>) {
+    const p = await this.imports.previewPriceRules(body);
+    return { ...p, rows: p.rows.map(({ edit: _e, ...r }) => r) };
+  }
+
+  /** Applies them in the background; follow it at jobs/:id. */
+  @SuperAdminOnly()
+  @Post('products/price-rules')
+  applyPriceRules(@Body(new ZodPipe(priceRulesSchema)) body: z.infer<typeof priceRulesSchema>, @CurrentUser() user: AuthUser) {
+    return this.imports.startPriceRules(body, user);
   }
 
   /** Imports this user started in the last few hours, so the page can pick a running one up again. */
