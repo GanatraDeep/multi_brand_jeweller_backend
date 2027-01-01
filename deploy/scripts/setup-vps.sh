@@ -101,7 +101,6 @@ POSTGRES_USER=jeweller
 POSTGRES_PASSWORD=$(secret 24)
 
 JWT_SECRET=$(secret 48)
-JWT_EXPIRES_IN=12h
 MAIL_SECRET=$(secret 48)
 CORS_ORIGINS=https://admin.$DOMAIN
 

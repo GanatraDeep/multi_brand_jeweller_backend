@@ -4,7 +4,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 import { AuthController } from './auth.controller';
 import { AuthGuard } from './auth.guard';
-import { AuthService } from './auth.service';
+import { AuthService, SESSION_DAYS } from './auth.service';
 import { PermissionsGuard } from './permissions.guard';
 
 @Module({
@@ -13,7 +13,7 @@ import { PermissionsGuard } from './permissions.guard';
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
         secret: config.getOrThrow<string>('JWT_SECRET'),
-        signOptions: { expiresIn: config.get('JWT_EXPIRES_IN', '12h') },
+        signOptions: { expiresIn: `${SESSION_DAYS}d` },
       }),
     }),
   ],

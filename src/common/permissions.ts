@@ -16,6 +16,8 @@ export const PERMISSIONS = {
   hrManage: 'hr.manage',
   /** Affiliates of a brand: approving, commission terms and paying withdrawals. */
   affiliatesManage: 'affiliates.manage',
+  /** Private stores: who may see the products, links and temporary accounts. */
+  accessManage: 'access.manage',
   /** The books of a brand: reports, expenses, bank matching and GST. */
   accountingRead: 'accounting.read',
   accountingWrite: 'accounting.write',

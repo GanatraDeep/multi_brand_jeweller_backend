@@ -22,7 +22,7 @@ export class AuthGuard implements CanActivate {
     const token = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
     if (!token) throw new UnauthorizedException();
 
-    let payload: { sub: string };
+    let payload: { sub: string; v?: number };
     try {
       payload = await this.jwt.verifyAsync(token);
     } catch {
@@ -37,7 +37,8 @@ export class AuthGuard implements CanActivate {
         },
       },
     });
-    if (!user?.isActive) throw new UnauthorizedException();
+    // Tokens from before versions existed count as version 0.
+    if (!user?.isActive || user.tokenVersion !== (payload.v ?? 0)) throw new UnauthorizedException();
 
     const authUser: AuthUser = {
       id: user.id,

@@ -3,6 +3,7 @@ import { round2 } from '../common/money';
 import { readCatalogueSettings } from '../catalogues/catalogue-settings';
 import type { Prisma } from '../generated/prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
+import { addressText } from '../sales/address';
 import { type EventName, type EventPayload, EVENTS } from './events';
 
 export interface CatalogueFile {
@@ -117,8 +118,25 @@ export async function buildContext(
   const owing = p.customerId ? await db.customer.findUnique({ where: { id: p.customerId } }) : null;
   if (p.customerId && !owing) return null;
 
-  const companyId = sale?.companyId ?? catalogue?.companyId ?? purchase?.companyId ?? owing?.companyId ?? null;
-  const storefrontId = sale?.storefrontId ?? catalogue?.storefrontId ?? owing?.storefrontId ?? null;
+  const access = p.accessId
+    ? await db.storeAccess.findUnique({
+        where: { id: p.accessId },
+        include: { customer: true, storefront: { select: { companyId: true } } },
+      })
+    : null;
+  if (p.accessId && !access) return null;
+  const request = p.orderRequestId
+    ? await db.orderRequest.findUnique({
+        where: { id: p.orderRequestId },
+        include: { customer: true, storefront: { select: { companyId: true } } },
+      })
+    : null;
+  if (p.orderRequestId && !request) return null;
+  const priv = access ?? request;
+
+  const companyId =
+    sale?.companyId ?? catalogue?.companyId ?? purchase?.companyId ?? owing?.companyId ?? priv?.storefront.companyId ?? null;
+  const storefrontId = sale?.storefrontId ?? catalogue?.storefrontId ?? owing?.storefrontId ?? priv?.storefrontId ?? null;
   const company = companyId ? await db.company.findUnique({ where: { id: companyId } }) : null;
   const storefront = companyId ? await catalogueStorefront(db, { companyId, storefrontId }) : null;
   const status = p.status ?? sale?.status ?? null;
@@ -191,6 +209,32 @@ export async function buildContext(
       bills: p.reminder.bills,
     };
   }
+  if (access) {
+    const c = access.customer;
+    context.customer = { ...party(c, c.phone, countryCode), address: c.address ?? '', gstin: c.gstin ?? '' };
+    context.access = {
+      businessName: access.businessName ?? '',
+      city: access.city ?? '',
+      message: access.message ?? '',
+      until: access.expiresAt?.toISOString() ?? '',
+    };
+  }
+  if (request) {
+    const c = request.contact as { name: string; phone: string; email?: string };
+    const lines = request.items as { quantity: number }[];
+    context.customer = {
+      ...party(c, c.phone, countryCode),
+      address: addressText(request.address) ?? '',
+      gstin: request.customer?.gstin ?? '',
+    };
+    context.request = {
+      number: request.number,
+      total: Number(request.total),
+      designCount: lines.length,
+      pieceCount: lines.reduce((s, l) => s + l.quantity, 0),
+      note: request.note ?? '',
+    };
+  }
   if (p.payment) context.payment = { reference: '', ...p.payment };
   if (invoice)
     context.invoice = {
@@ -244,8 +288,12 @@ export async function buildContext(
             ? `Order ${sale.number}`
             : purchase
               ? `Purchase ${purchase.number}`
-              : '',
-    refId: p.catalogueId ?? p.invoiceId ?? p.saleId ?? p.purchaseId ?? p.customerId ?? null,
+              : access
+                ? `Access for ${access.customer.name}`
+                : request
+                  ? `Order request ${request.number}`
+                  : '',
+    refId: p.catalogueId ?? p.invoiceId ?? p.saleId ?? p.purchaseId ?? p.customerId ?? p.accessId ?? p.orderRequestId ?? null,
     storefrontId,
     source: sale?.source ?? null,
     status,

@@ -187,6 +187,8 @@ export class AffiliatePanelController {
   @Get('products')
   async products(@Headers() h: StoreHeaders, @Query(new ZodPipe(productsSchema)) q: z.infer<typeof productsSchema>) {
     const { sf, me } = await this.signedIn(h);
+    // Being an affiliate does not open a private brand's catalogue; anyone may be able to sign up as one.
+    if (sf.isPrivate) return { items: [], total: 0, page: q.page, pageSize: q.pageSize };
     const [rules, base] = await Promise.all([this.ledger.rules(this.prisma, me), this.affiliates.siteUrl(sf.id)]);
     const ids = (key: 'productId' | 'categoryId') => rules.assigned.flatMap((a) => a[key] ?? []);
     const has = { contains: q.search, mode: 'insensitive' as const };

@@ -58,7 +58,12 @@ export class ProductsController implements OnModuleInit {
       const bulk = (p as { bulk?: BulkProductsInput }).bulk;
       return bulk ? this.products.bulk(bulk) : this.products.update(id!, p as UpdateInput);
     });
-    this.approvals.register('product.prices', (p, id) => {
+    this.approvals.register('product.prices', async (p, id) => {
+      const edits = (p as { sheetEdits?: ProductSheetEdit[] }).sheetEdits;
+      if (edits) {
+        for (const edit of edits) await this.products.applySheetEdit(edit);
+        return;
+      }
       // Prices entered on a purchase bill come without the rest of the listing.
       const priceOnly = (p as { priceOnly?: { storefrontId: string; price: number }[] }).priceOnly;
       return priceOnly ? this.products.setPrices(id!, priceOnly) : this.products.upsertListing(id!, p as ListingInput);

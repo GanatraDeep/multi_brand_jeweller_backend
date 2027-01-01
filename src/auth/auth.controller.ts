@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, Get, HttpCode, Patch, Post, Put } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, Headers, HttpCode, Patch, Post, Put } from '@nestjs/common';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { AuthUser, CurrentUser, Public } from '../common/decorators';
@@ -127,15 +127,15 @@ export class AuthController {
     });
   }
 
+  /** Signs out the user's other devices; this one goes on with the returned token. */
   @Put('me/password')
-  @HttpCode(204)
   async changePassword(@CurrentUser() user: AuthUser, @Body(new ZodPipe(passwordSchema)) body: z.infer<typeof passwordSchema>) {
-    await this.auth.changePassword(user.id, body.currentPassword, body.newPassword);
+    return this.auth.changePassword(user.id, body.currentPassword, body.newPassword);
   }
 
-  /** Current user with the companies they can access. */
+  /** Current user with the companies they can access. `accessToken` is set when it is time to renew the sign-in. */
   @Get('me')
-  async me(@CurrentUser() user: AuthUser) {
+  async me(@CurrentUser() user: AuthUser, @Headers('authorization') authorization: string) {
     const companies = await this.prisma.company.findMany({
       where: user.isSuperAdmin ? {} : { id: { in: user.memberships.map((m) => m.companyId) } },
       select: { id: true, name: true, slug: true },
@@ -145,7 +145,7 @@ export class AuthController {
       where: { id: user.id },
       select: { preferences: true, phone: true, avatarUrl: true },
     });
-    return { ...user, phone, avatarUrl, companies, preferences };
+    return { ...user, phone, avatarUrl, companies, preferences, accessToken: await this.auth.renew(user.id, authorization) };
   }
 
   /** Saves the signed-in user's own settings; keys left out are kept, null clears one. */

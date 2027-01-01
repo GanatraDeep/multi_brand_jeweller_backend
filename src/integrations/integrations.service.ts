@@ -183,6 +183,12 @@ export class IntegrationsService {
     } else if (event.startsWith('catalogue.')) {
       const c = await this.prisma.catalogue.findFirst({ ...newest, where: { status: 'READY', NOT: { files: { equals: [] } } } });
       payload = c && { catalogueId: c.id };
+    } else if (event.startsWith('access.')) {
+      const a = await this.prisma.storeAccess.findFirst(newest);
+      payload = a && { accessId: a.id };
+    } else if (event.startsWith('order_request.')) {
+      const r = await this.prisma.orderRequest.findFirst(newest);
+      payload = r && { orderRequestId: r.id };
     } else if (event.startsWith('invoice.')) {
       const i = await this.prisma.invoice.findFirst(newest);
       payload = i && { invoiceId: i.id };

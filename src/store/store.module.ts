@@ -5,10 +5,14 @@ import { CartsController } from '../carts/carts.controller';
 import { CartsService } from '../carts/carts.service';
 import { SalesModule } from '../sales/sales.module';
 import { StorefrontsModule } from '../storefronts/storefronts.module';
+import { AccessAdminController, AccessSummaryController } from './access-admin.controller';
+import { StoreAccessController } from './access.controller';
+import { StoreAccessService } from './access.service';
 import { CartService } from './cart.service';
 import { CheckoutController } from './checkout.controller';
 import { CheckoutService } from './checkout.service';
 import { CustomerAuthService } from './customer-auth.service';
+import { OrderRequestsService } from './order-requests.service';
 import { StoreController } from './store.controller';
 
 @Module({
@@ -24,8 +28,15 @@ import { StoreController } from './store.controller';
       }),
     }),
   ],
-  controllers: [StoreController, CheckoutController, CartsController],
-  providers: [CartService, CartsService, CheckoutService, CustomerAuthService],
+  controllers: [
+    StoreController,
+    CheckoutController,
+    StoreAccessController,
+    CartsController,
+    AccessAdminController,
+    AccessSummaryController,
+  ],
+  providers: [CartService, CartsService, CheckoutService, CustomerAuthService, StoreAccessService, OrderRequestsService],
   exports: [CartService],
 })
 export class StoreModule {}

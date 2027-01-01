@@ -1,8 +1,10 @@
 import {
   BadRequestException,
+  Body,
   Controller,
   Get,
   Header,
+  HttpCode,
   Param,
   Post,
   Query,
@@ -15,22 +17,28 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { AllowCentral, type AuthUser, CurrentUser, RequirePermission } from '../common/decorators';
+import { AllowCentral, type AuthUser, CurrentUser, RequirePermission, SuperAdminOnly } from '../common/decorators';
 import { PERMISSIONS } from '../common/permissions';
 import { ZodPipe } from '../common/zod.pipe';
 import { assertDirectAddAllowed } from '../catalog/catalogue-settings';
 import { PrismaService } from '../prisma/prisma.service';
 import { baseUrl } from '../media/media.controller';
 import { ImportsService } from './imports.service';
-import { MAX_IMPORT_BYTES } from './sheet';
+import { MAX_IMPORT_BYTES, MAX_PRODUCT_IMPORT_BYTES } from './sheet';
 
 type Upload = { buffer: Buffer; originalname?: string } | undefined;
 const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const fileInterceptor = FileInterceptor('file', { limits: { fileSize: MAX_IMPORT_BYTES } });
+const productFileInterceptor = FileInterceptor('file', { limits: { fileSize: MAX_PRODUCT_IMPORT_BYTES } });
 const importQuery = z.object({ downloadImages: z.enum(['true', 'false']).default('true') });
 const exportQuery = z.object({
   categoryId: z.uuid().optional(),
   status: z.enum(['ACTIVE', 'DRAFT', 'ARCHIVED']).optional(),
+});
+const priceRulesSchema = z.object({
+  categoryId: z.uuid().optional(),
+  addToBrands: z.boolean().default(false),
+  changeCost: z.boolean().default(false),
 });
 const productImportQuery = importQuery.extend({ skipExisting: z.enum(['true', 'false']).default('true') });
 
@@ -57,7 +65,7 @@ export class ImportsController {
 
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post('products/preview')
-  @UseInterceptors(fileInterceptor)
+  @UseInterceptors(productFileInterceptor)
   async previewProducts(@UploadedFile() file: Upload) {
     await assertDirectAddAllowed(this.prisma);
     const f = need(file);
@@ -67,7 +75,7 @@ export class ImportsController {
 
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post('products')
-  @UseInterceptors(fileInterceptor)
+  @UseInterceptors(productFileInterceptor)
   async importProducts(
     @UploadedFile() file: Upload,
     @Query(new ZodPipe(productImportQuery)) q: z.infer<typeof productImportQuery>,
@@ -96,7 +104,7 @@ export class ImportsController {
 
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post('products/update/preview')
-  @UseInterceptors(fileInterceptor)
+  @UseInterceptors(productFileInterceptor)
   async previewProductUpdates(@UploadedFile() file: Upload) {
     const f = need(file);
     const p = await this.imports.previewProductUpdates(f.buffer, f.originalname);
@@ -106,7 +114,7 @@ export class ImportsController {
   /** Applies the edited sheet in the background; follow it at jobs/:id. */
   @RequirePermission(PERMISSIONS.productsWrite)
   @Post('products/update')
-  @UseInterceptors(fileInterceptor)
+  @UseInterceptors(productFileInterceptor)
   updateProducts(
     @UploadedFile() file: Upload,
     @Query(new ZodPipe(importQuery)) q: z.infer<typeof importQuery>,
@@ -119,6 +127,22 @@ export class ImportsController {
       baseUrl: baseUrl(req),
       user,
     });
+  }
+
+  /** What the saved price rules would change on existing products. */
+  @SuperAdminOnly()
+  @HttpCode(200)
+  @Post('products/price-rules/preview')
+  async previewPriceRules(@Body(new ZodPipe(priceRulesSchema)) body: z.infer<typeof priceRulesSchema>) {
+    const p = await this.imports.previewPriceRules(body);
+    return { ...p, rows: p.rows.map(({ edit: _e, ...r }) => r) };
+  }
+
+  /** Applies them in the background; follow it at jobs/:id. */
+  @SuperAdminOnly()
+  @Post('products/price-rules')
+  applyPriceRules(@Body(new ZodPipe(priceRulesSchema)) body: z.infer<typeof priceRulesSchema>, @CurrentUser() user: AuthUser) {
+    return this.imports.startPriceRules(body, user);
   }
 
   /** Imports this user started in the last few hours, so the page can pick a running one up again. */

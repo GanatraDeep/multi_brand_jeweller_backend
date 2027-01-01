@@ -71,8 +71,9 @@ export class CustomerAuthService {
     return { token: await this.tokenFor(customer.id, sf.id), customer: present(customer) };
   }
 
-  tokenFor(customerId: string, storefrontId: string) {
-    return this.jwt.signAsync({ sub: customerId, sf: storefrontId, typ: 'customer' });
+  /** `version` is set for temporary accounts, whose sign-ins end when they get a new password. */
+  tokenFor(customerId: string, storefrontId: string, version?: number) {
+    return this.jwt.signAsync({ sub: customerId, sf: storefrontId, typ: 'customer', ...(version !== undefined && { v: version }) });
   }
 
   /** The signed-in customer of this brand, from the Authorization header; null for guests. */
@@ -80,9 +81,15 @@ export class CustomerAuthService {
     const token = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
     if (!token) return null;
     try {
-      const p = await this.jwt.verifyAsync<{ sub: string; sf: string; typ: string }>(token);
+      const p = await this.jwt.verifyAsync<{ sub: string; sf: string; typ: string; v?: number }>(token);
       if (p.typ !== 'customer' || p.sf !== sf.id) return null;
-      return await this.prisma.customer.findFirst({ where: { id: p.sub, storefrontId: sf.id } });
+      return await this.prisma.customer.findFirst({
+        where: {
+          id: p.sub,
+          storefrontId: sf.id,
+          ...(p.v !== undefined && { access: { is: { tokenVersion: p.v } } }),
+        },
+      });
     } catch {
       return null;
     }

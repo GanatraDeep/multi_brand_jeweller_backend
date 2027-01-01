@@ -9,7 +9,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { StorefrontsService } from '../storefronts/storefronts.service';
 import { publicCheckout } from '../storefronts/checkout-settings';
 import { describe, toRule } from '../storefronts/discounts';
-import { ensurePages, liveDesign } from '../storefronts/studio.controller';
+import { readDesign, type StoreDesign } from '../storefronts/design';
+import { ensurePages, liveDesign, starterMenus } from '../storefronts/studio.controller';
+import { StoreAccessService } from './access.service';
 import { pickImages, presentPrice } from './store-presenter';
 
 /** "Colour:Gold|Silver;Size:7" → [["Colour", ["Gold", "Silver"]], ["Size", ["7"]]] */
@@ -67,6 +69,8 @@ interface StoreHeaders {
   'x-storefront'?: string;
   'x-storefront-host'?: string;
   host?: string;
+  authorization?: string;
+  'x-store-access'?: string;
 }
 
 /**
@@ -79,6 +83,7 @@ export class StoreController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storefronts: StorefrontsService,
+    private readonly access: StoreAccessService,
   ) {}
 
   private async storefront(h: StoreHeaders) {
@@ -86,6 +91,13 @@ export class StoreController {
       ? await this.storefronts.resolveBySlug(h['x-storefront'])
       : await this.storefronts.resolveByHost(h['x-storefront-host'] ?? h.host ?? '');
     if (!sf) throw new NotFoundException('Unknown storefront');
+    return sf;
+  }
+
+  /** The brand, for a visitor who may see its products. Private brands refuse everyone else. */
+  private async shop(h: StoreHeaders) {
+    const sf = await this.storefront(h);
+    await this.access.require(sf, h);
     return sf;
   }
 
@@ -101,7 +113,9 @@ export class StoreController {
   async config(@Headers() h: StoreHeaders) {
     const sf = await this.storefront(h);
     const settings = (sf.settings ?? {}) as Record<string, unknown>;
-    const design = await liveDesign(this.prisma, sf);
+    const { open } = await this.access.visitor(sf, h);
+    const design = open ? await liveDesign(this.prisma, sf) : closedDesign(sf.theme);
+    const checkout = publicCheckout(sf.settings);
     const program = await this.prisma.affiliateProgram.findUnique({ where: { storefrontId: sf.id } });
     return {
       id: sf.id,
@@ -112,7 +126,9 @@ export class StoreController {
       defaultMoq: sf.defaultMoq,
       theme: design,
       settings: (settings.public ?? {}) as Record<string, unknown>,
-      checkout: publicCheckout(sf.settings),
+      // A private brand's bag is sent as a request: no payment method is needed, and none is offered.
+      checkout: sf.isPrivate ? { ...checkout, enabled: open, methods: [] } : checkout,
+      access: { private: sf.isPrivate, open },
       /** Null when the brand has no affiliate program; `open` when anyone can apply. */
       affiliates: program?.isEnabled ? { open: readProgram(program).selfRegister } : null,
     };
@@ -125,8 +141,10 @@ export class StoreController {
     await ensurePages(this.prisma, sf.id);
     const page = await this.prisma.storePage.findFirst({ where: { storefrontId: sf.id, slug, isPublished: true } });
     if (!page) throw new NotFoundException();
-    const sections = (Array.isArray(page.sections) ? page.sections : []) as { enabled?: boolean }[];
-    return { slug: page.slug, title: page.title, seo: page.seo, sections: sections.filter((s) => s.enabled !== false) };
+    const sections = (Array.isArray(page.sections) ? page.sections : []) as { type: string; enabled?: boolean }[];
+    const { open } = await this.access.visitor(sf, h);
+    const shown = sections.filter((s) => s.enabled !== false && (open || !hiddenSections(slug).has(s.type)));
+    return { slug: page.slug, title: page.title, seo: page.seo, sections: shown };
   }
 
   /** Live posts: published, with a publish date that has come. */
@@ -165,13 +183,14 @@ export class StoreController {
       orderBy: { publishedAt: 'desc' },
       take: 3,
     });
-    return { ...post, related };
+    const { open } = await this.access.visitor(sf, h);
+    return { ...post, productSkus: open ? post.productSkus : [], related };
   }
 
   /** Offers the brand shows on its website: running sales and public coupon codes. */
   @Get('offers')
   async offers(@Headers() h: StoreHeaders) {
-    const sf = await this.storefront(h);
+    const sf = await this.shop(h);
     const now = new Date();
     const rows = await this.prisma.discount.findMany({
       where: {
@@ -208,7 +227,7 @@ export class StoreController {
 
   @Get('categories')
   async categories(@Headers() h: StoreHeaders) {
-    const sf = await this.storefront(h);
+    const sf = await this.shop(h);
     return this.prisma.category.findMany({
       where: { isActive: true, products: { some: { status: 'ACTIVE', storefronts: { some: { storefrontId: sf.id, isVisible: true } } } } },
       select: {
@@ -224,7 +243,7 @@ export class StoreController {
 
   @Get('products')
   async products(@Headers() h: StoreHeaders, @Query(new ZodPipe(productsQuery)) q: z.infer<typeof productsQuery>) {
-    const sf = await this.storefront(h);
+    const sf = await this.shop(h);
     const skus = q.skus
       ?.split(',')
       .map((s) => s.trim())
@@ -267,7 +286,7 @@ export class StoreController {
 
   @Get('products/:sku')
   async product(@Headers() h: StoreHeaders, @Param('sku') sku: string) {
-    const sf = await this.storefront(h);
+    const sf = await this.shop(h);
     const row = await this.prisma.storefrontProduct.findFirst({
       where: { storefrontId: sf.id, isVisible: true, product: { sku, status: 'ACTIVE' } },
       include: listingInclude,
@@ -275,6 +294,31 @@ export class StoreController {
     if (!row) throw new NotFoundException();
     return present(row, sf);
   }
+}
+
+/** Sections that show products, their photos or prices. Visitors of a private brand get pages without them. */
+const PRODUCT_SECTIONS = ['categories', 'products', 'offers', 'gallery'];
+/** The home page's own pictures are usually of the products too, so only its words are left. */
+const HOME_SECTIONS = [...PRODUCT_SECTIONS, 'hero', 'banner', 'imageText'];
+const hiddenSections = (slug: string) => new Set(slug === 'home' ? HOME_SECTIONS : PRODUCT_SECTIONS);
+
+/** The design for a visitor who may not see the products: no shop links, category names or price ranges. */
+function closedDesign(theme: unknown): StoreDesign {
+  const design = starterMenus(readDesign(theme), []);
+  const visible = (l: { url: string }) => !/^\/(shop|products|offers|bag|checkout)(\/|\?|#|$)/.test(l.url);
+  return {
+    ...design,
+    header: {
+      ...design.header,
+      showSearch: false,
+      menu: design.header.menu.filter(visible).map((m) => ({ ...m, children: m.children.filter(visible) })),
+    },
+    footer: {
+      ...design.footer,
+      columns: design.footer.columns.map((c) => ({ ...c, links: c.links.filter(visible) })).filter((c) => c.links.length),
+    },
+    filters: { ...design.filters, priceRanges: [] },
+  };
 }
 
 const listingInclude = {

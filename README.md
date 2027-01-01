@@ -49,6 +49,7 @@ header, or the request host.
 | Catalogues | `/admin/catalogues`, `/store/catalogues/:token` | Photo PDF and web page of an order or a draft, built in the background |
 | Integrations | `/admin/integrations` | WhatsApp or any HTTP API per event, with a playground and a sent log. Super admin only |
 | Affiliates | `/admin/storefronts/:id/affiliates`, `/store/affiliate/*` | One program per brand. See [Affiliate program](#affiliate-program) |
+| Private stores | `/admin/storefronts/:id/access/*`, `/store/access/*`, `/store/order-requests` | Per brand. See [Private stores](#private-stores) |
 | Accounting | `/admin/accounting/*` | Separate books per brand, one combined view. See [Accounting](#accounting) |
 | Ops | `/health`, `/store/domain-check` | Health check, Caddy on-demand TLS |
 
@@ -65,6 +66,25 @@ withdrawal. Staff need the `affiliates.manage` permission; only the owner change
 - **Wallet**: commission is pending until the order is delivered, the return window is over and (by default) it is
   fully paid. A cancelled order takes it back.
 - **Withdrawals**: the affiliate asks from their panel; the office pays outside the system and records the reference.
+
+## Private stores
+
+The owner can make any brand private (`Storefront.isPrivate`) under Private stores in the admin. Brands that are not
+private work as before.
+
+- **What is withheld**: `StoreAccessService.require` guards products, categories, offers and the cart, so the server
+  refuses them, not just the page. The home page keeps only its words, other pages lose their product sections, and
+  menus lose their shop links. A new public route that shows products must call it too.
+- **Ways in**: a customer signs in with an email code and asks for access, which the brand approves for good or until a
+  date; a link that ends at a set time (`/access/<token>`); or a temporary account with a login ID and password. Every
+  request checks them again, so ending one works from the next click.
+- **Orders**: checkout is closed. The bag is sent as an `OrderRequest`, which holds no stock and no money. Accepting it,
+  with lower quantities if needed, makes a normal order at the prices the customer saw.
+- **Who decides**: `access.manage` for customers, links and accounts; `sales.read` and `sales.write` for order requests.
+- **Notices**: email to the addresses in the settings, or else the owner and the brand's admins; and the events
+  `access.requested`, `access.approved` and `order_request.created` for WhatsApp.
+- **Not covered**: catalogues staff send by link keep working until they expire, blog posts stay public, and a photo's own
+  address keeps working for someone who already has it.
 
 ## Accounting
 
