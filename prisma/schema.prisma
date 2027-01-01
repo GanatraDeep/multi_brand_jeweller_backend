@@ -134,6 +134,8 @@ model User {
   avatarUrl    String?
   isSuperAdmin Boolean  @default(false)
   isActive     Boolean  @default(true)
+  /// Counts up when the password changes; sign-ins from before stop working.
+  tokenVersion Int      @default(0)
   /// Personal settings such as the sidebar layout (see auth.controller.ts preferencesSchema).
   preferences  Json     @default("{}")
   createdAt    DateTime @default(now())

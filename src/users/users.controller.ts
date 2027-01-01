@@ -68,7 +68,7 @@ export class UsersController {
     const { password, ...rest } = body;
     return this.prisma.user.update({
       where: { id },
-      data: { ...rest, ...(password ? { passwordHash: await bcrypt.hash(password, 10) } : {}) },
+      data: { ...rest, ...(password ? { passwordHash: await bcrypt.hash(password, 10), tokenVersion: { increment: 1 } } : {}) },
       select: userSelect,
     });
   }

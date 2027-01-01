@@ -4,6 +4,7 @@
  */
 import 'reflect-metadata';
 import type { INestApplication } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import bcrypt from 'bcryptjs';
 import request from 'supertest';
@@ -1141,7 +1142,10 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
       .post('/auth/reset-password')
       .send({ email: 'admin@test.local', code: codeIn(reset), password: 'again-new-pass' })
       .expect(400);
-    await http().post('/auth/login').send({ email: 'admin@test.local', password: 'brand-new-pass' }).expect(200);
+    // A new password signs out every device that was signed in with the old one.
+    await http().get('/auth/me').set(auth()).expect(401);
+    const back = await http().post('/auth/login').send({ email: 'admin@test.local', password: 'brand-new-pass' }).expect(200);
+    token = back.body.accessToken;
 
     // Sign-in codes go out from the mailbox picked for them.
     await http().post('/auth/login-code').send({ email: 'admin@test.local' }).expect(200);
@@ -1163,7 +1167,32 @@ describe.skipIf(!dbUrl)('MVP flow: product → purchase → sale → storefront'
     expect((await http().get('/auth/me').set(auth()).expect(200)).body).toMatchObject({ name: 'Deep', phone: '9825000000' });
     await http().patch('/auth/me').set(auth()).send({ email: 'deep@test.local' }).expect(400);
     await http().put('/auth/me/password').set(auth()).send({ currentPassword: 'wrong', newPassword: 'secret123' }).expect(400);
-    await http().put('/auth/me/password').set(auth()).send({ currentPassword: 'brand-new-pass', newPassword: 'secret123' }).expect(204);
+    const changed = await http()
+      .put('/auth/me/password')
+      .set(auth())
+      .send({ currentPassword: 'brand-new-pass', newPassword: 'secret123' })
+      .expect(200);
+    await http().get('/auth/me').set(auth()).expect(401);
+    token = changed.body.accessToken;
+
+    // Signed in for 30 days from the last use: a token older than a day comes back renewed.
+    const fresh = await http().get('/auth/me').set(auth()).expect(200);
+    expect(fresh.body.accessToken).toBeUndefined();
+    const sign = (o: { v?: number; expiresIn: number }) =>
+      new JwtService({ secret: 'test-secret' }).sign({ sub: fresh.body.id, v: o.v }, { expiresIn: o.expiresIn });
+    const DAY = 24 * 3600;
+    const old = { Authorization: `Bearer ${sign({ v: 2, expiresIn: 20 * DAY })}` };
+    const renewed = (await http().get('/auth/me').set(old).expect(200)).body.accessToken as string;
+    const { exp } = JSON.parse(Buffer.from(renewed.split('.')[1], 'base64url').toString()) as { exp: number };
+    expect(exp - Date.now() / 1000).toBeGreaterThan(29 * DAY);
+    await http()
+      .get('/auth/me')
+      .set({ Authorization: `Bearer ${renewed}` })
+      .expect(200);
+    await http()
+      .get('/auth/me')
+      .set({ Authorization: `Bearer ${sign({ v: 2, expiresIn: -1 })}` })
+      .expect(401);
 
     // Invoices and order updates
     const sale = await http()

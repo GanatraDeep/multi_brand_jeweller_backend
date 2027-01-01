@@ -6,6 +6,10 @@ import type { OneTimeCodePurpose } from '../generated/prisma/client';
 import { emailLayout, MailService } from '../mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 
+/** A sign-in ends after this many days without using the admin; using it starts the count again. */
+export const SESSION_DAYS = 30;
+const DAY_SECONDS = 24 * 3600;
+
 const CODE_MINUTES = 10;
 const MAX_ATTEMPTS = 5;
 const RESEND_SECONDS = 60;
@@ -18,8 +22,25 @@ export class AuthService {
     private readonly mail: MailService,
   ) {}
 
-  private token(userId: string) {
-    return this.jwt.signAsync({ sub: userId }).then((accessToken) => ({ accessToken }));
+  private async token(user: { id: string; tokenVersion: number }) {
+    return { accessToken: await this.jwt.signAsync({ sub: user.id, v: user.tokenVersion }) };
+  }
+
+  /** A fresh token for someone already signed in, at most once a day; undefined while theirs is still new. */
+  async renew(userId: string, authorization: string) {
+    const { exp } = this.jwt.decode<{ exp: number }>(authorization.slice('Bearer '.length));
+    if (exp - Date.now() / 1000 > (SESSION_DAYS - 1) * DAY_SECONDS) return undefined;
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { id: true, tokenVersion: true } });
+    return (await this.token(user)).accessToken;
+  }
+
+  /** Saves a new password and signs the user out everywhere; the returned token is for the device that changed it. */
+  private async setPassword(userId: string, password: string) {
+    const user = await this.prisma.user.update({
+      where: { id: userId },
+      data: { passwordHash: await bcrypt.hash(password, 10), tokenVersion: { increment: 1 } },
+    });
+    return this.token(user);
   }
 
   async login(email: string, password: string) {
@@ -27,7 +48,7 @@ export class AuthService {
     if (!user?.isActive || !(await bcrypt.compare(password, user.passwordHash))) {
       throw new UnauthorizedException('Invalid email or password');
     }
-    return this.token(user.id);
+    return this.token(user);
   }
 
   /** Which email-based sign-in options the login page can offer. */
@@ -103,18 +124,17 @@ export class AuthService {
 
   async resetPassword(email: string, code: string, password: string) {
     const user = await this.useCode(email, 'PASSWORD_RESET', code);
-    await this.prisma.user.update({ where: { id: user.id }, data: { passwordHash: await bcrypt.hash(password, 10) } });
-    return this.token(user.id);
+    return this.setPassword(user.id, password);
   }
 
   async loginWithCode(email: string, code: string) {
     const user = await this.useCode(email, 'LOGIN', code);
-    return this.token(user.id);
+    return this.token(user);
   }
 
   async changePassword(userId: string, currentPassword: string, newPassword: string) {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
     if (!(await bcrypt.compare(currentPassword, user.passwordHash))) throw new BadRequestException('Current password is wrong');
-    await this.prisma.user.update({ where: { id: userId }, data: { passwordHash: await bcrypt.hash(newPassword, 10) } });
+    return this.setPassword(userId, newPassword);
   }
 }
